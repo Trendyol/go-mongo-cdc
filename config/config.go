@@ -112,7 +112,11 @@ func (c *Config) SetDefault() {
 }
 
 func (c *Config) setDefaultMongo() {
-	if c.MongoDB.Connection.AuthSource == "" && c.MongoDB.Connection.Username != "" {
+	lowerURI := strings.ToLower(strings.TrimSpace(c.MongoDB.Connection.URI))
+	if c.MongoDB.Connection.AuthSource == "" &&
+		c.MongoDB.Connection.Username != "" &&
+		!strings.HasPrefix(lowerURI, "mongodb+srv://") &&
+		!strings.Contains(lowerURI, "authsource=") {
 		c.MongoDB.Connection.AuthSource = "admin"
 	}
 

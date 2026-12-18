@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,14 +156,19 @@ type mongoIndexViewImpl struct {
 	iv mongo.IndexView
 }
 
-// NormalizeURI preserves explicit mongodb:// or mongodb+srv:// schemes and prepends mongodb:// otherwise.
+// NormalizeURI preserves explicit mongodb:// or mongodb+srv:// schemes (normalizing the scheme
+// prefix to lowercase as required by mongo-driver/v2) and prepends mongodb:// otherwise.
 func NormalizeURI(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "mongodb://") || strings.HasPrefix(lower, "mongodb+srv://") {
-		return trimmed
+	switch {
+	case strings.HasPrefix(lower, "mongodb://"):
+		return "mongodb://" + trimmed[len("mongodb://"):]
+	case strings.HasPrefix(lower, "mongodb+srv://"):
+		return "mongodb+srv://" + trimmed[len("mongodb+srv://"):]
+	default:
+		return "mongodb://" + trimmed
 	}
-	return "mongodb://" + trimmed
 }
 
 func buildTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
@@ -202,12 +208,7 @@ func buildTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-// NewMongoClient connects to MongoDB using driver v2 and verifies connectivity with a primary ping.
-func NewMongoClient(ctx context.Context, cfg config.MongoDB) (Client, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
+func buildClientOptions(cfg config.MongoDB) (*options.ClientOptions, error) {
 	clientOpts := options.Client().
 		SetRetryWrites(true).
 		SetRetryReads(true).
@@ -215,15 +216,22 @@ func NewMongoClient(ctx context.Context, cfg config.MongoDB) (Client, error) {
 		ApplyURI(NormalizeURI(cfg.Connection.URI))
 
 	if cfg.Connection.Username != "" && cfg.Connection.Password != "" {
-		authSource := cfg.Connection.AuthSource
-		if authSource == "" {
-			authSource = "admin"
+		var cred options.Credential
+		if clientOpts.Auth != nil {
+			cred = *clientOpts.Auth
 		}
-		clientOpts.SetAuth(options.Credential{
-			Username:   cfg.Connection.Username,
-			Password:   cfg.Connection.Password,
-			AuthSource: authSource,
-		})
+		cred.Username = cfg.Connection.Username
+		cred.Password = cfg.Connection.Password
+		switch {
+		case cfg.Connection.AuthSource != "":
+			cred.AuthSource = cfg.Connection.AuthSource
+		case cred.AuthSource != "":
+		case uriQueryParam(cfg.Connection.URI, "authsource") != "":
+			cred.AuthSource = uriQueryParam(cfg.Connection.URI, "authsource")
+		default:
+			cred.AuthSource = "admin"
+		}
+		clientOpts.SetAuth(cred)
 	}
 
 	tlsCfg, err := buildTLSConfig(cfg.Connection.TLS)
@@ -249,6 +257,37 @@ func NewMongoClient(ctx context.Context, cfg config.MongoDB) (Client, error) {
 	}
 	if cfg.Timeouts.ServerSelectionTimeoutMS > 0 {
 		clientOpts.SetServerSelectionTimeout(time.Duration(cfg.Timeouts.ServerSelectionTimeoutMS) * time.Millisecond)
+	}
+
+	return clientOpts, nil
+}
+
+func uriQueryParam(rawURI, wantKey string) string {
+	idx := strings.Index(rawURI, "?")
+	if idx == -1 || idx+1 >= len(rawURI) {
+		return ""
+	}
+	values, err := url.ParseQuery(rawURI[idx+1:])
+	if err != nil {
+		return ""
+	}
+	for k, vals := range values {
+		if strings.EqualFold(k, wantKey) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+// NewMongoClient connects to MongoDB using driver v2 and verifies connectivity with a primary ping.
+func NewMongoClient(ctx context.Context, cfg config.MongoDB) (Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	clientOpts, err := buildClientOptions(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := mongo.Connect(clientOpts)

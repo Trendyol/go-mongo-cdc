@@ -55,12 +55,26 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 		t.Errorf("default PingTimeoutMS = %d, want 10000", cfg.MongoDB.Timeouts.PingTimeoutMS)
 	}
 
-	// AuthSource defaults to "admin" when Username is provided.
+	// AuthSource defaults to "admin" when Username is provided on a plain URI,
+	// but is left unset for SRV URIs or URIs with an explicit authSource query parameter.
 	cfgWithAuth := validBaseConfig()
 	cfgWithAuth.MongoDB.Connection.Username = "alice"
 	cfgWithAuth.MongoDB.Connection.Password = "secret"
 	cfgWithAuth.MongoDB.Connection.AuthSource = ""
 	cfgWithAuth.SetDefault()
+	if cfgWithAuth.MongoDB.Connection.AuthSource != "admin" {
+		t.Errorf("default AuthSource = %q, want admin", cfgWithAuth.MongoDB.Connection.AuthSource)
+	}
+
+	cfgSRV := validBaseConfig()
+	cfgSRV.MongoDB.Connection.URI = "mongodb+srv://cluster0.example.net/testdb"
+	cfgSRV.MongoDB.Connection.Username = "alice"
+	cfgSRV.MongoDB.Connection.Password = "secret"
+	cfgSRV.MongoDB.Connection.AuthSource = ""
+	cfgSRV.SetDefault()
+	if cfgSRV.MongoDB.Connection.AuthSource != "" {
+		t.Errorf("SRV URI should defer AuthSource to TXT/URI resolution, got %q", cfgSRV.MongoDB.Connection.AuthSource)
+	}
 	// Small MaxPoolSize (< 5) and large HeartbeatInterval (>= 90s) must still validate after SetDefault().
 	cfgSmall := validBaseConfig()
 	cfgSmall.MongoDB.ConnectionPool.MaxPoolSize = 2

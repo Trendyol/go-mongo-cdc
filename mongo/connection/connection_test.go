@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,14 +26,83 @@ func TestNormalizeURI(t *testing.T) {
 		{in: "localhost:27017", want: "mongodb://localhost:27017"},
 		{in: "  host1:27017,host2:27017/?replicaSet=rs0 ", want: "mongodb://host1:27017,host2:27017/?replicaSet=rs0"},
 		{in: "mongodb://localhost:27017", want: "mongodb://localhost:27017"},
-		{in: "MONGODB://localhost:27017", want: "MONGODB://localhost:27017"},
+		{in: "MONGODB://localhost:27017", want: "mongodb://localhost:27017"},
 		{in: "mongodb+srv://cluster.example.net/mydb", want: "mongodb+srv://cluster.example.net/mydb"},
+		{in: "MONGODB+SRV://User:Pass@Cluster.Example.Net/MyDB", want: "mongodb+srv://User:Pass@Cluster.Example.Net/MyDB"},
 	}
 
 	for _, tc := range tests {
 		if got := NormalizeURI(tc.in); got != tc.want {
 			t.Errorf("NormalizeURI(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestBuildClientOptions_SRVAndCredentialMerging(t *testing.T) {
+	// Preserves URI authSource when separate Username/Password are provided without config AuthSource.
+	opts, err := buildClientOptions(config.MongoDB{
+		Connection: config.Connection{
+			URI:      "mongodb://localhost:27017/mydb?authSource=customAuth",
+			Username: "alice",
+			Password: "secret",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildClientOptions failed: %v", err)
+	}
+	if err := opts.Validate(); err != nil {
+		t.Fatalf("opts.Validate failed: %v", err)
+	}
+	if opts.Auth == nil || opts.Auth.Username != "alice" || opts.Auth.Password != "secret" || opts.Auth.AuthSource != "customAuth" {
+		t.Fatalf("unexpected merged auth options: %+v", opts.Auth)
+	}
+
+	// Preserves URI authMechanism when embedded credentials are overridden via config.
+	optsMech, err := buildClientOptions(config.MongoDB{
+		Connection: config.Connection{
+			URI:      "mongodb://orig:origpass@localhost:27017/mydb?authMechanism=SCRAM-SHA-256&authSource=customAuth",
+			Username: "alice",
+			Password: "secret",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildClientOptions(mech) failed: %v", err)
+	}
+	if err := optsMech.Validate(); err != nil {
+		t.Fatalf("optsMech.Validate failed: %v", err)
+	}
+	if optsMech.Auth == nil || optsMech.Auth.AuthMechanism != "SCRAM-SHA-256" || optsMech.Auth.AuthSource != "customAuth" {
+		t.Fatalf("expected authMechanism and authSource preserved, got %+v", optsMech.Auth)
+	}
+
+	// Explicit config.AuthSource overrides URI authSource.
+	optsOverride, err := buildClientOptions(config.MongoDB{
+		Connection: config.Connection{
+			URI:        "mongodb://localhost:27017/mydb?authSource=fromURI",
+			Username:   "alice",
+			Password:   "secret",
+			AuthSource: "fromConfig",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildClientOptions override failed: %v", err)
+	}
+	if optsOverride.Auth == nil || optsOverride.Auth.AuthSource != "fromConfig" {
+		t.Fatalf("expected explicit AuthSource=fromConfig, got %+v", optsOverride.Auth)
+	}
+
+	// SRV URI must be passed directly as mongodb+srv:// (triggering SRV lookup, not mangled with mongodb://).
+	srvOpts, err := buildClientOptions(config.MongoDB{
+		Connection: config.Connection{
+			URI: "MONGODB+SRV://user:pass@nonexistent.invalid/mydb",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildClientOptions(SRV) returned unexpected error: %v", err)
+	}
+	valErr := srvOpts.Validate()
+	if valErr == nil || !strings.Contains(valErr.Error(), "SRV lookup") {
+		t.Fatalf("expected SRV lookup attempt for mongodb+srv:// URI, got: %v", valErr)
 	}
 }
 

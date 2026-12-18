@@ -122,7 +122,7 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 
 | Variable                                  | Type   | Required | Default | Description                                                     |
 |-------------------------------------------|--------|----------|---------|-----------------------------------------------------------------|
-| `mongodb.connection.uri`                  | string | yes      |         | MongoDB URI (`mongodb://...`, `mongodb+srv://...`, or `host:port`) |
+| `mongodb.connection.uri`                  | string | yes      |         | MongoDB URI (`mongodb://...`, `mongodb+srv://...`, or `host:port`). SRV URIs preserve DNS SRV/TXT discovery and default TLS behavior. |
 | `mongodb.connection.database`             | string | yes      |         | MongoDB database name                                           |
 | `mongodb.connection.collection`           | string | yes      |         | MongoDB collection name                                         |
 | `mongodb.connection.username`             | string | no       |         | MongoDB username for authentication                             |
