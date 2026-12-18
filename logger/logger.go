@@ -1,12 +1,14 @@
 package logger
 
 import (
+	"context"
 	"fmt"
-
-	"go.uber.org/zap"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync/atomic"
 )
-
-var Log Logger
 
 const (
 	ERROR = "error"
@@ -16,92 +18,178 @@ const (
 	TRACE = "trace"
 )
 
+// LevelTrace is a custom slog level more verbose than slog.LevelDebug.
+const LevelTrace = slog.LevelDebug - 4
+
+// Logger is the structured/formatted logger interface used across go-mongo-cdc.
 type Logger interface {
-	Trace(message string, args ...interface{})
-	Debug(message string, args ...interface{})
-	Info(message string, args ...interface{})
-	Warn(message string, args ...interface{})
-	Error(message string, args ...interface{})
-	Log(level string, message string, args ...interface{})
+	Trace(message string, args ...any)
+	Debug(message string, args ...any)
+	Info(message string, args ...any)
+	Warn(message string, args ...any)
+	Error(message string, args ...any)
+	Log(level string, message string, args ...any)
 }
 
-type Loggers struct {
-	Zap *zap.Logger
+type safeLoggerProxy struct {
+	inner  atomic.Pointer[Logger]
+	custom atomic.Bool
 }
 
-func (loggers *Loggers) Trace(message string, args ...interface{}) {
-	loggers.Log(TRACE, message, args...)
+func (p *safeLoggerProxy) current() Logger {
+	if l := p.inner.Load(); l != nil {
+		return *l
+	}
+	return newSlogLogger(os.Stdout, slog.LevelInfo)
 }
 
-func (loggers *Loggers) Debug(message string, args ...interface{}) {
-	loggers.Log(DEBUG, message, args...)
+func (p *safeLoggerProxy) set(l Logger, isCustom bool) {
+	if l == nil {
+		return
+	}
+	p.inner.Store(&l)
+	p.custom.Store(isCustom)
 }
 
-func (loggers *Loggers) Info(message string, args ...interface{}) {
-	loggers.Log(INFO, message, args...)
+func (p *safeLoggerProxy) Trace(message string, args ...any) { p.current().Trace(message, args...) }
+func (p *safeLoggerProxy) Debug(message string, args ...any) { p.current().Debug(message, args...) }
+func (p *safeLoggerProxy) Info(message string, args ...any)  { p.current().Info(message, args...) }
+func (p *safeLoggerProxy) Warn(message string, args ...any)  { p.current().Warn(message, args...) }
+func (p *safeLoggerProxy) Error(message string, args ...any) { p.current().Error(message, args...) }
+func (p *safeLoggerProxy) Log(level, message string, args ...any) {
+	p.current().Log(level, message, args...)
 }
 
-func (loggers *Loggers) Warn(message string, args ...interface{}) {
-	loggers.Log(WARN, message, args...)
+var defaultProxy = &safeLoggerProxy{}
+
+// Log is the default package logger. It is always initialized and safe for concurrent use.
+var Log Logger = defaultProxy
+
+func init() {
+	defaultProxy.set(newSlogLogger(os.Stdout, slog.LevelInfo), false)
 }
 
-func (loggers *Loggers) Error(message string, args ...interface{}) {
-	loggers.Log(ERROR, message, args...)
+// SlogLogger implements Logger backed by the standard library log/slog JSON handler.
+type SlogLogger struct {
+	slog *slog.Logger
 }
 
-func (loggers *Loggers) Log(level string, message string, args ...interface{}) {
-	formattedMsg := fmt.Sprintf(message, args...)
+func newSlogLogger(w io.Writer, level slog.Level) *SlogLogger {
+	if w == nil {
+		w = os.Stdout
+	}
+	handler := slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			switch a.Key {
+			case slog.MessageKey:
+				a.Key = "message"
+			case slog.LevelKey:
+				if lvl, ok := a.Value.Any().(slog.Level); ok && lvl == LevelTrace {
+					a.Value = slog.StringValue("TRACE")
+				}
+			}
+			return a
+		},
+	})
+	return &SlogLogger{slog: slog.New(handler)}
+}
 
-	switch level {
+// NewSlogLogger constructs a Logger backed by a JSON slog.Logger writing to w at level.
+func NewSlogLogger(w io.Writer, level slog.Level) Logger {
+	return newSlogLogger(w, level)
+}
+
+// GetLogger returns the currently active underlying Logger implementation.
+func GetLogger() Logger {
+	return defaultProxy.current()
+}
+
+// SetLogger replaces the package-level Log implementation safely for concurrent callers.
+// Once a custom logger is installed via SetLogger, InitDefaultLoggerIfUnset will preserve it.
+func SetLogger(l Logger) {
+	if l == nil || l == defaultProxy {
+		return
+	}
+	defaultProxy.set(l, true)
+}
+
+// InitDefaultLogger initializes the package-level JSON slog logger at the given level.
+func InitDefaultLogger(logLevel string) error {
+	level, err := ParseLevel(logLevel)
+	if err != nil {
+		return err
+	}
+	defaultProxy.set(newSlogLogger(os.Stdout, level), false)
+	return nil
+}
+
+// InitDefaultLoggerIfUnset validates logLevel and updates the built-in JSON slog logger
+// only if the caller has not explicitly installed a custom logger via SetLogger.
+func InitDefaultLoggerIfUnset(logLevel string) error {
+	level, err := ParseLevel(logLevel)
+	if err != nil {
+		return err
+	}
+	if !defaultProxy.custom.Load() {
+		defaultProxy.set(newSlogLogger(os.Stdout, level), false)
+	}
+	return nil
+}
+
+// ParseLevel converts a string log level (trace, debug, info, warn, error) into a slog.Level.
+func ParseLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case ERROR:
-		loggers.Zap.Error(formattedMsg)
-	case WARN:
-		loggers.Zap.Warn(formattedMsg)
-	case INFO:
-		loggers.Zap.Info(formattedMsg)
+		return slog.LevelError, nil
+	case WARN, "warning":
+		return slog.LevelWarn, nil
+	case INFO, "":
+		return slog.LevelInfo, nil
 	case DEBUG:
-		loggers.Zap.Debug(formattedMsg)
+		return slog.LevelDebug, nil
 	case TRACE:
-		loggers.Zap.Debug(formattedMsg)
+		return LevelTrace, nil
 	default:
-		loggers.Zap.Info(formattedMsg)
+		return slog.LevelInfo, fmt.Errorf("unknown log level: %q (must be trace, debug, info, warn, or error)", level)
 	}
 }
 
-func InitDefaultLogger(logLevel string) {
-	config := zap.NewProductionConfig()
-
-	level, err := parseLogLevel(logLevel)
-	if err != nil {
-		zap.L().Error("error while logger parse level", zap.Error(err))
-		panic(err)
-	}
-
-	config.Level = level
-	config.Encoding = "json"
-	config.EncoderConfig.MessageKey = "message"
-
-	zapLogger, err := config.Build(zap.AddCallerSkip(2))
-	if err != nil {
-		panic(err)
-	}
-
-	Log = &Loggers{
-		Zap: zapLogger,
-	}
+func (l *SlogLogger) Trace(message string, args ...any) {
+	l.logAt(LevelTrace, message, args...)
 }
 
-func parseLogLevel(level string) (zap.AtomicLevel, error) {
-	switch level {
-	case ERROR:
-		return zap.NewAtomicLevelAt(zap.ErrorLevel), nil
-	case WARN:
-		return zap.NewAtomicLevelAt(zap.WarnLevel), nil
-	case INFO:
-		return zap.NewAtomicLevelAt(zap.InfoLevel), nil
-	case DEBUG, TRACE:
-		return zap.NewAtomicLevelAt(zap.DebugLevel), nil
-	default:
-		return zap.NewAtomicLevelAt(zap.InfoLevel), fmt.Errorf("unknown log level: %s", level)
+func (l *SlogLogger) Debug(message string, args ...any) {
+	l.logAt(slog.LevelDebug, message, args...)
+}
+
+func (l *SlogLogger) Info(message string, args ...any) {
+	l.logAt(slog.LevelInfo, message, args...)
+}
+
+func (l *SlogLogger) Warn(message string, args ...any) {
+	l.logAt(slog.LevelWarn, message, args...)
+}
+
+func (l *SlogLogger) Error(message string, args ...any) {
+	l.logAt(slog.LevelError, message, args...)
+}
+
+func (l *SlogLogger) Log(level, message string, args ...any) {
+	lvl, err := ParseLevel(level)
+	if err != nil {
+		lvl = slog.LevelInfo
 	}
+	l.logAt(lvl, message, args...)
+}
+
+func (l *SlogLogger) logAt(level slog.Level, message string, args ...any) {
+	if !l.slog.Enabled(context.Background(), level) {
+		return
+	}
+	formatted := message
+	if len(args) > 0 {
+		formatted = fmt.Sprintf(message, args...)
+	}
+	l.slog.Log(context.Background(), level, formatted)
 }

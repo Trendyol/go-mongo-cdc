@@ -1,11 +1,11 @@
 package stream
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,13 +19,21 @@ import (
 	"github.com/Trendyol/go-mongo-cdc/mongo/connection"
 	"github.com/Trendyol/go-mongo-cdc/mongo/message"
 	"github.com/Trendyol/go-mongo-cdc/partition"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo/options"
-	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
+// ErrOplogHistoryLost indicates that a change stream resume token is no longer valid in the oplog
+// and a full partition re-snapshot is required.
 var ErrOplogHistoryLost = errors.New("oplog history lost, re-snapshot required")
+
+const (
+	mongoErrCodeInvalidResumeToken      = 260
+	mongoErrCodeChangeStreamFatalError  = 280
+	mongoErrCodeChangeStreamHistoryLost = 286
+)
 
 type PartitionStream interface {
 	Start(ctx context.Context) error
@@ -61,22 +69,30 @@ type partitionStream struct {
 	workerID               string
 	cfg                    config.Config
 	wg                     sync.WaitGroup
+	reconcileMu            sync.Mutex
+	ctxMu                  sync.Mutex
 	streamsMutex           sync.RWMutex
 	eventHandlerMutex      sync.RWMutex
+	stopped                bool
 }
 
 type streamWorker struct {
 	lastEventTime                   time.Time
-	pendingBootstrapCheckpointID    interface{}
-	stream                          connection.ChangeStream
+	pendingBootstrapCheckpointID    any
 	ctx                             context.Context
 	cancel                          context.CancelFunc
+	doneCh                          chan struct{}
 	bootstrapState                  *bootstrapProcessState
-	lastClusterTime                 *primitive.Timestamp
-	pendingCommitClusterTime        *primitive.Timestamp
+	lastClusterTime                 *bson.Timestamp
+	pendingCommitClusterTime        *bson.Timestamp
 	pendingCommitToken              []byte
 	lastAckedToken                  []byte
 	inFlightEvents                  sync.WaitGroup
+	nextEventSeq                    uint64
+	lastAckedSeq                    uint64
+	pendingCommitSeq                uint64
+	nextBootstrapSeq                uint64
+	lastBootstrapAckedSeq           uint64
 	ackedEventCount                 int
 	partitionID                     int
 	pendingBootstrapCheckpointCount int
@@ -84,12 +100,13 @@ type streamWorker struct {
 	tokenMutex                      sync.RWMutex
 	bootstrapStateMutex             sync.RWMutex
 	commitMutex                     sync.Mutex
+	saveMutex                       sync.Mutex
 	pendingBootstrapMutex           sync.Mutex
 	stopping                        bool
 }
 
 type streamStartInfo struct {
-	startAtOperationTime *primitive.Timestamp
+	startAtOperationTime *bson.Timestamp
 	resumeToken          []byte
 	shouldBootstrap      bool
 }
@@ -97,12 +114,14 @@ type streamStartInfo struct {
 func NewPartitionStream(
 	client connection.Client,
 	cfg config.Config,
-	metric metric.Metric,
+	m metric.Metric,
 	listener ListenerFunc,
 	workerID string,
 ) PartitionStream {
 	database := client.Database(cfg.MongoDB.Connection.Database)
-	collection := database.Collection(cfg.MongoDB.Connection.Collection)
+	// Pin both bootstrap reads and change streams to Primary so pre-bootstrap clusterTime and
+	// document scans execute against a consistent primary timeline without secondary lag.
+	collection := database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, readpref.Primary())
 	changeStreamCollection := database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, readpref.Primary())
 
 	partitionManager := partition.NewManager(workerID, client, cfg.MongoDB.Connection.Database, cfg.Partition)
@@ -110,12 +129,13 @@ func NewPartitionStream(
 		client,
 		cfg.MongoDB.Connection.Database,
 		cfg.MongoDB.Connection.Collection,
-		cfg.Partition.ConsumerGroup)
+		cfg.Partition.ConsumerGroup,
+	)
 
 	return &partitionStream{
 		client:                 client,
 		cfg:                    cfg,
-		metric:                 metric,
+		metric:                 m,
 		listener:               listener,
 		eventHandler:           models.DefaultEventHandler,
 		collection:             collection,
@@ -129,62 +149,77 @@ func NewPartitionStream(
 }
 
 func (ps *partitionStream) Start(ctx context.Context) error {
-	ps.ctx, ps.cancel = context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	ps.ctxMu.Lock()
+	ps.ctx = runCtx
+	ps.cancel = cancel
+	ps.ctxMu.Unlock()
 
-	if err := ps.ensureReplicaSetOrSharded(ps.ctx); err != nil {
+	if err := ps.ensureReplicaSetOrSharded(runCtx); err != nil {
 		return err
 	}
 
-	if err := ps.partitionManager.Initialize(ps.ctx); err != nil {
+	if err := ps.partitionManager.Initialize(runCtx); err != nil {
 		return fmt.Errorf("failed to initialize partition manager: %w", err)
 	}
 
-	select {
-	case <-ps.ctx.Done():
-		logger.Log.Debug("Event processing cancelled during initial delay")
-		return ps.ctx.Err()
-	case <-time.After(30 * time.Second):
-		logger.Log.Debug("Initial delay completed before acquiring partitions")
+	if ps.cfg.Partition.StartupDelay > 0 {
+		logger.Log.Debug("Waiting startupDelay=%v before acquiring initial partitions", ps.cfg.Partition.StartupDelay)
+		timer := time.NewTimer(ps.cfg.Partition.StartupDelay)
+		select {
+		case <-runCtx.Done():
+			timer.Stop()
+			logger.Log.Debug("Event processing cancelled during startup delay")
+			return runCtx.Err()
+		case <-timer.C:
+		}
 	}
 
+	ps.partitionManager.SetBeforeReleaseCallback(ps.stopAndFlushPartitions)
 	ps.partitionManager.SetPartitionsChangedCallback(ps.reconcilePartitionAssignments)
+	ps.partitionManager.SetHealthCallback(ps.metric.SetReady)
 
-	if err := ps.acquireAndStartInitialPartitions(); err != nil {
+	if err := ps.acquireAndStartInitialPartitions(runCtx); err != nil {
 		logger.Log.Error("Failed to acquire initial partitions: %v", err)
 		return err
 	}
 
-	<-ps.ctx.Done()
+	// Start background rebalance monitoring only after StartupDelay, callbacks, and initial acquisition finish.
+	ps.partitionManager.StartMonitor()
+	ps.metric.SetReady(true)
+
+	<-runCtx.Done()
+	ps.metric.SetReady(false)
 	logger.Log.Debug("Partition stream Start() context cancelled")
-	return ps.ctx.Err()
+	return runCtx.Err()
 }
 
 func (ps *partitionStream) ensureReplicaSetOrSharded(ctx context.Context) error {
-	result := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}})
-
-	var isMaster bson.M
-	if err := result.Decode(&isMaster); err != nil {
-		return err
+	var resp bson.M
+	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&resp); err != nil {
+		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&resp); fallbackErr != nil {
+			return err
+		}
 	}
 
-	if _, ok := isMaster["setName"]; ok {
+	if _, ok := resp["setName"]; ok {
 		logger.Log.Info("Connected to MongoDB replica set")
 		return nil
 	}
 
-	if msg, ok := isMaster["msg"]; ok && msg == "isdbgrid" {
-		logger.Log.Debug("Connected to MongoDB sharded cluster")
+	if msg, ok := resp["msg"]; ok && msg == "isdbgrid" {
+		logger.Log.Info("Connected to MongoDB sharded cluster")
 		return nil
 	}
 
 	return errors.New(
-		"MongoDB is not running as a replica set or sharded cluster. " +
-			"Change streams require replica set or sharded cluster",
+		"MongoDB is not running as a replica set or sharded cluster; " +
+			"change streams require a replica set or sharded cluster",
 	)
 }
 
-func (ps *partitionStream) acquireAndStartInitialPartitions() error {
-	partitions, err := ps.partitionManager.AcquirePartitions(ps.ctx)
+func (ps *partitionStream) acquireAndStartInitialPartitions(ctx context.Context) error {
+	partitions, err := ps.partitionManager.AcquirePartitions(ctx)
 	if err != nil {
 		return err
 	}
@@ -193,9 +228,40 @@ func (ps *partitionStream) acquireAndStartInitialPartitions() error {
 	return nil
 }
 
-func (ps *partitionStream) reconcilePartitionAssignments(newPartitions []int) {
-	eventHandler := ps.getEventHandler()
+// stopAndFlushPartitions stops workers for partitions about to be surrendered in MongoDB,
+// waits for in-flight events and worker goroutines to exit, and flushes final checkpoints (auto mode).
+func (ps *partitionStream) stopAndFlushPartitions(partitionsToStop []int) {
+	if len(partitionsToStop) == 0 {
+		return
+	}
 
+	ps.reconcileMu.Lock()
+	defer ps.reconcileMu.Unlock()
+
+	eventHandler := ps.getEventHandler()
+	for _, partitionID := range partitionsToStop {
+		eventHandler.BeforePartitionStop(partitionID)
+	}
+
+	workersToStop := ps.stopPartitionWorkers(partitionsToStop)
+	ps.drainAndFlushWorkers(workersToStop, eventHandler)
+	ps.removeWorkersFromMap(workersToStop)
+
+	if len(workersToStop) > 0 {
+		ps.metric.IncPartitionRebalanceTotal()
+	}
+
+	ps.streamsMutex.RLock()
+	activeCount := len(ps.activeStreams)
+	ps.streamsMutex.RUnlock()
+	ps.metric.SetActivePartitionCount(activeCount)
+}
+
+func (ps *partitionStream) reconcilePartitionAssignments(newPartitions []int) {
+	ps.reconcileMu.Lock()
+	defer ps.reconcileMu.Unlock()
+
+	eventHandler := ps.getEventHandler()
 	partitionsToStop, partitionsToStart := ps.computePartitionDiff(newPartitions)
 
 	for _, partitionID := range partitionsToStop {
@@ -203,16 +269,7 @@ func (ps *partitionStream) reconcilePartitionAssignments(newPartitions []int) {
 	}
 
 	workersToStop := ps.stopPartitionWorkers(partitionsToStop)
-
-	for _, worker := range workersToStop {
-		logger.Log.Debug("Waiting for in-flight events to complete for partition %d", worker.partitionID)
-		worker.inFlightEvents.Wait()
-		logger.Log.Debug("All in-flight events completed for partition %d", worker.partitionID)
-		eventHandler.AfterPartitionStop(worker.partitionID)
-		ps.commitPendingBootstrapFromWorker(worker)
-		ps.Commit()
-	}
-
+	ps.drainAndFlushWorkers(workersToStop, eventHandler)
 	ps.removeWorkersFromMap(workersToStop)
 
 	for _, partitionID := range partitionsToStart {
@@ -237,21 +294,72 @@ func (ps *partitionStream) reconcilePartitionAssignments(newPartitions []int) {
 	logger.Log.Debug("Active partitions updated - count: %d, partitions: %v", activeCount, newPartitions)
 }
 
-// computePartitionDiff compares the active streams against the newly assigned
-// partitions and returns which partitions must be stopped and which must be started.
+func (ps *partitionStream) drainAndFlushWorkers(workers []*streamWorker, eventHandler models.EventHandler) {
+	if len(workers) == 0 {
+		return
+	}
+
+	// Drain all surrendered workers concurrently under a single bounded GracefulShutdownTimeout.
+	var drainWG sync.WaitGroup
+	for _, worker := range workers {
+		drainWG.Add(1)
+		go func(w *streamWorker) {
+			defer drainWG.Done()
+			ps.drainSingleWorker(w)
+		}(worker)
+	}
+	drainWG.Wait()
+
+	for _, worker := range workers {
+		if eventHandler != nil {
+			eventHandler.AfterPartitionStop(worker.partitionID)
+		}
+		if ps.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
+			ps.commitPendingBootstrapFromWorker(worker)
+			ps.commitWorkerChangeStream(worker)
+		}
+	}
+}
+
+func (ps *partitionStream) drainSingleWorker(worker *streamWorker) {
+	timeout := ps.cfg.GracefulShutdownTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	inFlightDone := make(chan struct{})
+	go func() {
+		worker.inFlightEvents.Wait()
+		close(inFlightDone)
+	}()
+
+	timer := time.NewTimer(timeout)
+	select {
+	case <-inFlightDone:
+		timer.Stop()
+	case <-timer.C:
+		logger.Log.Warn("Timed out (%v) waiting for in-flight events for partition %d", timeout, worker.partitionID)
+	}
+
+	if worker.doneCh == nil {
+		return
+	}
+
+	doneTimer := time.NewTimer(timeout)
+	select {
+	case <-worker.doneCh:
+		doneTimer.Stop()
+	case <-doneTimer.C:
+		logger.Log.Warn("Timed out (%v) waiting for partition %d worker goroutine to exit", timeout, worker.partitionID)
+	}
+}
+
 func (ps *partitionStream) computePartitionDiff(newPartitions []int) (partitionsToStop, partitionsToStart []int) {
-	ps.streamsMutex.Lock()
-	defer ps.streamsMutex.Unlock()
+	ps.streamsMutex.RLock()
+	defer ps.streamsMutex.RUnlock()
 
 	for partitionID := range ps.activeStreams {
-		found := false
-		for _, p := range newPartitions {
-			if p == partitionID {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(newPartitions, partitionID) {
 			partitionsToStop = append(partitionsToStop, partitionID)
 		}
 	}
@@ -265,10 +373,8 @@ func (ps *partitionStream) computePartitionDiff(newPartitions []int) (partitions
 	return partitionsToStop, partitionsToStart
 }
 
-// stopPartitionWorkers marks the given partitions as stopping, cancels their
-// contexts and returns the workers that were actually stopped.
 func (ps *partitionStream) stopPartitionWorkers(partitionsToStop []int) []*streamWorker {
-	workersToStop := make([]*streamWorker, 0)
+	workersToStop := make([]*streamWorker, 0, len(partitionsToStop))
 	if len(partitionsToStop) == 0 {
 		return workersToStop
 	}
@@ -293,7 +399,6 @@ func (ps *partitionStream) stopPartitionWorkers(partitionsToStop []int) []*strea
 	return workersToStop
 }
 
-// removeWorkersFromMap drops the stopped workers from the active streams map.
 func (ps *partitionStream) removeWorkersFromMap(workersToStop []*streamWorker) {
 	if len(workersToStop) == 0 {
 		return
@@ -303,32 +408,50 @@ func (ps *partitionStream) removeWorkersFromMap(workersToStop []*streamWorker) {
 	defer ps.streamsMutex.Unlock()
 
 	for _, worker := range workersToStop {
-		delete(ps.activeStreams, worker.partitionID)
+		if cur, ok := ps.activeStreams[worker.partitionID]; ok && cur == worker {
+			delete(ps.activeStreams, worker.partitionID)
+		}
 	}
 }
 
-// startNewPartitionWorkers creates and launches a worker for each partition that
-// is not already active, returning whether any new worker was started.
+func (ps *partitionStream) newStreamWorker(parentCtx context.Context, partitionID int) *streamWorker {
+	workerCtx, workerCancel := context.WithCancel(parentCtx)
+	return &streamWorker{
+		partitionID:   partitionID,
+		lastEventTime: time.Now(),
+		ctx:           workerCtx,
+		cancel:        workerCancel,
+		doneCh:        make(chan struct{}),
+	}
+}
+
 func (ps *partitionStream) startNewPartitionWorkers(partitionsToStart []int) bool {
-	startedAny := false
 	if len(partitionsToStart) == 0 {
-		return startedAny
+		return false
+	}
+
+	ps.ctxMu.Lock()
+	parentCtx := ps.ctx
+	ps.ctxMu.Unlock()
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 
 	ps.streamsMutex.Lock()
 	defer ps.streamsMutex.Unlock()
 
+	if ps.stopped {
+		return false
+	}
+
+	startedAny := false
 	for _, partitionID := range partitionsToStart {
 		if _, exists := ps.activeStreams[partitionID]; exists {
 			continue
 		}
 		logger.Log.Debug("Starting stream for partition %d", partitionID)
 
-		worker := &streamWorker{
-			partitionID:   partitionID,
-			lastEventTime: time.Now(),
-		}
-		worker.ctx, worker.cancel = context.WithCancel(ps.ctx)
+		worker := ps.newStreamWorker(parentCtx, partitionID)
 
 		ps.activeStreams[partitionID] = worker
 		ps.metric.IncPartitionAcquireTotal()
@@ -341,8 +464,35 @@ func (ps *partitionStream) startNewPartitionWorkers(partitionsToStart []int) boo
 	return startedAny
 }
 
+func (ps *partitionStream) resetWorkerInMemoryState(worker *streamWorker) {
+	worker.saveMutex.Lock()
+	defer worker.saveMutex.Unlock()
+
+	worker.tokenMutex.Lock()
+	worker.lastAckedToken = nil
+	worker.lastClusterTime = nil
+	worker.ackedEventCount = 0
+	worker.nextEventSeq = 0
+	worker.lastAckedSeq = 0
+	worker.tokenMutex.Unlock()
+
+	worker.commitMutex.Lock()
+	worker.pendingCommitToken = nil
+	worker.pendingCommitClusterTime = nil
+	worker.pendingCommitSeq = 0
+	worker.commitMutex.Unlock()
+
+	worker.pendingBootstrapMutex.Lock()
+	worker.pendingBootstrapCheckpointID = nil
+	worker.pendingBootstrapCheckpointCount = 0
+	worker.nextBootstrapSeq = 0
+	worker.lastBootstrapAckedSeq = 0
+	worker.pendingBootstrapMutex.Unlock()
+}
+
 func (ps *partitionStream) managePartitionWorkerLifecycle(worker *streamWorker) {
 	defer ps.wg.Done()
+	defer close(worker.doneCh)
 
 	b := backoff.New(backoff.StreamRetryConfig)
 
@@ -351,182 +501,166 @@ func (ps *partitionStream) managePartitionWorkerLifecycle(worker *streamWorker) 
 		case <-worker.ctx.Done():
 			return
 		default:
-			err := ps.startOrResumePartitionStream(worker)
-			if err == nil {
-				logger.Log.Debug("Partition stream completed normally - partitionId: %d", worker.partitionID)
-				return
+		}
+
+		err := ps.startOrResumePartitionStream(worker, b.Reset)
+		if err == nil {
+			logger.Log.Debug("Partition stream completed normally - partitionId: %d", worker.partitionID)
+			return
+		}
+
+		if errors.Is(err, context.Canceled) || worker.ctx.Err() != nil {
+			logger.Log.Debug("Partition stream cancelled - partitionId: %d", worker.partitionID)
+			return
+		}
+
+		if errors.Is(err, ErrOplogHistoryLost) {
+			logger.Log.Warn("Oplog history lost detected, triggering automatic re-snapshot - partitionId: %d", worker.partitionID)
+			ps.metric.IncResumeTokenExpiredTotal()
+
+			// Clear stale in-memory tokens first so concurrent/shutdown flushes cannot resurrect them.
+			ps.resetWorkerInMemoryState(worker)
+
+			clearCtx, clearCancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
+			clearTokErr := ps.checkpointManager.ClearResumeToken(clearCtx, worker.partitionID)
+			clearCancel()
+			if clearTokErr != nil {
+				logger.Log.Error("Failed to clear resume token during oplog recovery - partitionId: %d, error: %v",
+					worker.partitionID, clearTokErr)
 			}
 
-			if errors.Is(err, context.Canceled) {
-				logger.Log.Debug("Partition stream cancelled - partitionId: %d", worker.partitionID)
-				return
+			clearCtx2, clearCancel2 := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
+			clearBootErr := ps.checkpointManager.ClearBootstrapProgress(clearCtx2, worker.partitionID)
+			clearCancel2()
+			if clearBootErr != nil {
+				logger.Log.Error("Failed to clear bootstrap progress during oplog recovery - partitionId: %d, error: %v",
+					worker.partitionID, clearBootErr)
 			}
 
-			if errors.Is(err, ErrOplogHistoryLost) {
-				logger.Log.Warn("Oplog history lost detected, triggering automatic re-snapshot - partitionId: %d", worker.partitionID)
-				ps.metric.IncResumeTokenExpiredTotal()
-
-				clearCtx, clearCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if clearErr := ps.checkpointManager.ClearResumeToken(clearCtx, worker.partitionID); clearErr != nil {
-					logger.Log.Error("Failed to clear resume token during oplog recovery - partitionId: %d, error: %v", worker.partitionID, clearErr)
-				}
-				clearCancel()
-
-				clearCtx2, clearCancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-				if clearErr := ps.checkpointManager.ClearBootstrapProgress(clearCtx2, worker.partitionID); clearErr != nil {
-					logger.Log.Error("Failed to clear bootstrap progress during oplog recovery - partitionId: %d, error: %v", worker.partitionID, clearErr)
-				}
-				clearCancel2()
-
-				logger.Log.Debug("Checkpoint cleared, next iteration will trigger full bootstrap - partitionId: %d", worker.partitionID)
-
-				select {
-				case <-time.After(2 * time.Second):
-				case <-worker.ctx.Done():
+			if clearTokErr != nil || clearBootErr != nil {
+				if sleepErr := b.Sleep(worker.ctx); sleepErr != nil {
 					return
 				}
-				b.Reset()
 				continue
 			}
 
-			logger.Log.Error("Partition stream error, retrying - partitionId: %d, error: %v", worker.partitionID, err)
-			ps.metric.IncChangeStreamErrorTotal()
-			ps.metric.IncChangeStreamRestartTotal()
-
-			delay, _ := b.NextDelay()
-			logger.Log.Debug("Backing off for %v before retry - partitionId: %d", delay, worker.partitionID)
-
+			timer := time.NewTimer(2 * time.Second)
 			select {
-			case <-time.After(delay):
+			case <-timer.C:
 			case <-worker.ctx.Done():
+				timer.Stop()
 				return
 			}
+			b.Reset()
+			continue
+		}
+
+		logger.Log.Error("Partition stream error, retrying - partitionId: %d, error: %v", worker.partitionID, err)
+		ps.metric.IncChangeStreamErrorTotal()
+		ps.metric.IncChangeStreamRestartTotal()
+
+		if sleepErr := b.Sleep(worker.ctx); sleepErr != nil {
+			return
 		}
 	}
 }
 
-func (ps *partitionStream) startOrResumePartitionStream(worker *streamWorker) error {
-	if !ps.verifyPartitionOwnership(worker.ctx, worker.partitionID) {
+func (ps *partitionStream) startOrResumePartitionStream(worker *streamWorker, onProgress func()) error {
+	if !ps.partitionManager.VerifyPartitionOwnership(worker.ctx, worker.partitionID) {
 		logger.Log.Warn("Partition ownership verification failed at start - partitionId: %d", worker.partitionID)
 		return fmt.Errorf("partition %d not owned by this worker", worker.partitionID)
 	}
 
-	startInfo, err := ps.determineStreamStartState(worker.partitionID)
+	startInfo, err := ps.determineStreamStartState(worker.ctx, worker.partitionID)
 	if err != nil {
 		return fmt.Errorf("failed to prepare stream start: %w", err)
 	}
 
 	if startInfo.shouldBootstrap {
 		logger.Log.Info("Starting bootstrap flow for partition %d", worker.partitionID)
-		ps.metric.SetBootstrapStatus(true)
-		err := ps.executeFullBootstrapFlow(worker)
-		ps.metric.SetBootstrapStatus(false)
-		return err
+		return ps.executeFullBootstrapFlow(worker, startInfo.startAtOperationTime, onProgress)
 	}
 
 	logger.Log.Info("Starting change stream for partition %d", worker.partitionID)
-	return ps.startAndManageChangeStream(worker, startInfo.resumeToken, startInfo.startAtOperationTime)
+	return ps.startAndManageChangeStream(worker, startInfo.resumeToken, startInfo.startAtOperationTime, onProgress)
 }
 
-func (ps *partitionStream) determineStreamStartState(partitionID int) (*streamStartInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (ps *partitionStream) determineStreamStartState(ctx context.Context, partitionID int) (*streamStartInfo, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	resumeToken, clusterTime, err := ps.checkpointManager.GetResumeToken(ctx, partitionID)
+	cp, err := ps.checkpointManager.GetCheckpoint(opCtx, partitionID)
 	if err != nil {
-		logger.Log.Error("Failed to get resume token - partitionId: %d, error: %v", partitionID, err)
+		logger.Log.Error("Failed to get checkpoint state - partitionId: %d, error: %v", partitionID, err)
 		return nil, err
 	}
 
-	bootstrapLastID, err := ps.checkpointManager.GetBootstrapProgress(ctx, partitionID)
-	if err != nil {
-		logger.Log.Error("Failed to get bootstrap progress - partitionId: %d, error: %v", partitionID, err)
-		return nil, err
+	if cp == nil {
+		return &streamStartInfo{shouldBootstrap: true}, nil
 	}
 
-	shouldBootstrap := bootstrapLastID != nil || (resumeToken == nil && clusterTime == nil)
+	var clusterTime *bson.Timestamp
+	if cp.LastClusterTime != (bson.Timestamp{}) {
+		ct := cp.LastClusterTime
+		clusterTime = &ct
+	}
 
-	if bootstrapLastID != nil {
-		logger.Log.Info("Found incomplete bootstrap, will continue - partitionId: %d, lastId: %v", partitionID, bootstrapLastID)
+	shouldBootstrap := cp.IsBootstrapping || (len(cp.ResumeToken) == 0 && clusterTime == nil)
+	if cp.IsBootstrapping {
+		logger.Log.Info("Found incomplete bootstrap, will continue - partitionId: %d, lastId: %v", partitionID, cp.BootstrapLastID)
 	}
 
 	return &streamStartInfo{
-		resumeToken:          resumeToken,
+		resumeToken:          cp.ResumeToken,
 		startAtOperationTime: clusterTime,
 		shouldBootstrap:      shouldBootstrap,
 	}, nil
 }
 
-func (ps *partitionStream) executeFullBootstrapFlow(worker *streamWorker) error {
-	if !ps.verifyPartitionOwnership(worker.ctx, worker.partitionID) {
-		logger.Log.Warn("Partition ownership verification failed before bootstrap - partitionId: %d", worker.partitionID)
-		return fmt.Errorf("partition %d not owned by this worker during bootstrap verification", worker.partitionID)
+func (ps *partitionStream) fetchCurrentDbOperationTime(ctx context.Context) (*bson.Timestamp, error) {
+	var resp struct {
+		OperationTime bson.Timestamp `bson:"operationTime"`
+		ClusterTime   struct {
+			ClusterTime bson.Timestamp `bson:"clusterTime"`
+		} `bson:"$clusterTime"`
 	}
 
-	opTime, err := ps.fetchCurrentDbOperationTimeWithRetry(worker.ctx, 3)
-	if err != nil {
-		logger.Log.Warn("Could not get server operation time before bootstrap - partitionId: %d, error: %v", worker.partitionID, err)
-	}
-
-	if err := ps.runBootstrapWithRetries(worker); err != nil {
-		return fmt.Errorf("bootstrap failed after retries for partition %d: %w", worker.partitionID, err)
-	}
-
-	if opTime != nil {
-		saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		if err := ps.checkpointManager.SaveBootstrapClusterTime(saveCtx, worker.partitionID, *opTime); err != nil {
-			logger.Log.Warn("Failed to save bootstrap cluster time - partitionId: %d, error: %v", worker.partitionID, err)
+	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&resp); err != nil {
+		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&resp); fallbackErr != nil {
+			return nil, err
 		}
-		cancel()
 	}
 
-	logger.Log.Info("Bootstrap completed, transitioning to change stream for partition %d", worker.partitionID)
-
-	return ps.startAndManageChangeStream(worker, nil, opTime)
-}
-
-func (ps *partitionStream) fetchCurrentDbOperationTime(ctx context.Context) (*primitive.Timestamp, error) {
-	result := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}})
-	var isMaster bson.M
-	if err := result.Decode(&isMaster); err != nil {
-		return nil, err
-	}
-
-	if opTime, ok := isMaster["operationTime"].(primitive.Timestamp); ok {
+	if resp.OperationTime != (bson.Timestamp{}) {
+		opTime := resp.OperationTime
 		return &opTime, nil
+	}
+	if resp.ClusterTime.ClusterTime != (bson.Timestamp{}) {
+		ct := resp.ClusterTime.ClusterTime
+		return &ct, nil
 	}
 	return nil, nil
 }
 
-func (ps *partitionStream) fetchCurrentDbOperationTimeWithRetry(ctx context.Context, maxRetries int) (*primitive.Timestamp, error) {
+func (ps *partitionStream) fetchCurrentDbOperationTimeWithRetry(ctx context.Context, maxRetries int) (*bson.Timestamp, error) {
 	cfg := backoff.DefaultConfig
 	cfg.MaxRetries = maxRetries
 	b := backoff.New(cfg)
 
 	var lastErr error
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		opTime, err := ps.fetchCurrentDbOperationTime(ctx)
 		if err == nil && opTime != nil {
-			logger.Log.Debug("Successfully obtained operation time from database after %d attempts", b.Attempts())
 			return opTime, nil
 		}
 
 		lastErr = err
-		attempts := b.Attempts()
-		if err != nil {
-			logger.Log.Warn("Failed to get operation time, attempt %d/%d: %v", attempts+1, maxRetries, err)
-		} else {
-			logger.Log.Warn("Operation time is nil, attempt %d/%d", attempts+1, maxRetries)
-		}
-
 		if sleepErr := b.Sleep(ctx); sleepErr != nil {
-			if sleepErr == backoff.ErrMaxRetriesExceeded {
+			if errors.Is(sleepErr, backoff.ErrMaxRetriesExceeded) {
 				break
 			}
 			return nil, sleepErr
@@ -534,11 +668,15 @@ func (ps *partitionStream) fetchCurrentDbOperationTimeWithRetry(ctx context.Cont
 	}
 
 	logger.Log.Warn(
-		"Failed to get operation time from database after %d attempts, using current time as fallback. Last error: %v",
-		b.Attempts(),
-		lastErr,
+		"Failed to get operation time from database after %d attempts, using current time fallback: %v",
+		b.Attempts(), lastErr,
 	)
 
+	fallbackOpTime := currentTimestampFallback()
+	return &fallbackOpTime, nil
+}
+
+func currentTimestampFallback() bson.Timestamp {
 	now := time.Now().Unix()
 	var t uint32
 	switch {
@@ -549,316 +687,16 @@ func (ps *partitionStream) fetchCurrentDbOperationTimeWithRetry(ctx context.Cont
 	default:
 		t = uint32(now)
 	}
-
-	fallbackOpTime := &primitive.Timestamp{T: t, I: 1}
-	logger.Log.Debug("Using fallback operation time: %v", fallbackOpTime)
-
-	return fallbackOpTime, nil
-}
-
-func (ps *partitionStream) getBootstrapProgressWithRetry(partitionID int, maxRetries int) (interface{}, error) {
-	cfg := backoff.DefaultConfig
-	cfg.MaxRetries = maxRetries
-	b := backoff.New(cfg)
-
-	var lastErr error
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-
-		bootstrapLastID, err := ps.checkpointManager.GetBootstrapProgress(ctx, partitionID)
-		cancel()
-
-		if err == nil {
-			logger.Log.Debug("Successfully obtained bootstrap progress after %d attempts - partitionId: %d", b.Attempts(), partitionID)
-			return bootstrapLastID, nil
-		}
-
-		lastErr = err
-		attempts := b.Attempts()
-		logger.Log.Warn("Failed to get bootstrap progress, attempt %d/%d - partitionId: %d, error: %v", attempts+1, maxRetries, partitionID, err)
-
-		delay, ok := b.NextDelay()
-		if !ok {
-			return nil, fmt.Errorf(
-				"failed to get bootstrap progress after %d attempts for partition %d, last error: %v",
-				attempts,
-				partitionID,
-				lastErr,
-			)
-		}
-
-		time.Sleep(delay)
-	}
-}
-
-func (ps *partitionStream) runBootstrapWithRetries(worker *streamWorker) error {
-	b := backoff.New(backoff.SlowConfig)
-
-	for {
-		select {
-		case <-worker.ctx.Done():
-			return worker.ctx.Err()
-		default:
-		}
-
-		attempts := b.Attempts()
-		logger.Log.Debug("Bootstrap attempt %d/%d for partition %d", attempts+1, b.Config.MaxRetries, worker.partitionID)
-
-		err := ps.bootstrapPartition(worker)
-		if err == nil {
-			logger.Log.Info("Bootstrap successful for partition %d after %d attempts", worker.partitionID, attempts)
-			return nil
-		}
-
-		if errors.Is(err, context.Canceled) {
-			logger.Log.Debug("Bootstrap cancelled for partition %d", worker.partitionID)
-			return err
-		}
-
-		logger.Log.Warn("Bootstrap attempt %d/%d failed for partition %d: %v", attempts, b.Config.MaxRetries, worker.partitionID, err)
-
-		if sleepErr := b.Sleep(worker.ctx); sleepErr != nil {
-			if sleepErr == backoff.ErrMaxRetriesExceeded {
-				return fmt.Errorf("bootstrap failed after %d attempts for partition %d", attempts, worker.partitionID)
-			}
-			return sleepErr
-		}
-	}
-}
-
-func (ps *partitionStream) bootstrapPartition(worker *streamWorker) error {
-	logger.Log.Debug("Starting bootstrap for partition %d", worker.partitionID)
-
-	filter, err := ps.loadBootstrapStateAndCreateFilter(worker.partitionID)
-	if err != nil {
-		return fmt.Errorf("failed to load bootstrap state for partition %d: %w", worker.partitionID, err)
-	}
-
-	cursor, err := ps.queryDocumentsForBootstrap(worker, filter)
-	if err != nil {
-		return err
-	}
-	defer cursor.Close(worker.ctx)
-
-	return ps.iterateAndProcessBootstrapCursor(worker, cursor)
-}
-
-func (ps *partitionStream) loadBootstrapStateAndCreateFilter(partitionID int) (bson.D, error) {
-	bootstrapLastID, err := ps.getBootstrapProgressWithRetry(partitionID, 3)
-	if err != nil {
-		logger.Log.Error("Bootstrap progress error - partitionId: %d, err: %v", partitionID, err)
-		return nil, err
-	}
-
-	filter := ps.buildBootstrapPartitionFilter(partitionID)
-
-	if bootstrapLastID == nil {
-		logger.Log.Info("Starting fresh bootstrap - partitionId: %d", partitionID)
-		return filter, nil
-	}
-
-	filter = append(filter, bson.E{Key: "_id", Value: bson.M{"$gt": bootstrapLastID}})
-
-	logger.Log.Info("Resuming bootstrap - partitionId: %d, lastId: %v", partitionID, bootstrapLastID)
-
-	return filter, nil
-}
-
-func (ps *partitionStream) queryDocumentsForBootstrap(
-	worker *streamWorker,
-	filter bson.D,
-) (connection.Cursor, error) {
-	batchSize := ps.cfg.Checkpoint.BootstrapQueryBatchSize
-
-	opts := options.Find().
-		SetSort(bson.D{{Key: "_id", Value: 1}}).
-		SetHint(bson.D{{Key: "_id", Value: 1}}).
-		SetBatchSize(batchSize).
-		SetNoCursorTimeout(true).
-		SetMaxTime(12 * time.Hour)
-
-	return ps.collection.Find(worker.ctx, filter, opts)
-}
-
-func (ps *partitionStream) iterateAndProcessBootstrapCursor(worker *streamWorker, cursor connection.Cursor) error {
-	processState := &bootstrapProcessState{
-		bootstrapCompleted: false,
-	}
-
-	worker.bootstrapStateMutex.Lock()
-	worker.bootstrapState = processState
-	worker.bootstrapStateMutex.Unlock()
-
-	defer func() {
-		worker.bootstrapStateMutex.Lock()
-		worker.bootstrapState = nil
-		worker.bootstrapStateMutex.Unlock()
-	}()
-
-	if ps.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
-		bootstrapCtx, bootstrapCancel := context.WithCancel(worker.ctx)
-		defer bootstrapCancel()
-		bootstrapTicker := time.NewTicker(ps.cfg.Checkpoint.BootstrapSaveInterval)
-		defer bootstrapTicker.Stop()
-		go ps.startPeriodicBootstrapCommit(bootstrapCtx, worker, processState, bootstrapTicker)
-		defer ps.saveFinalBootstrapProgressOnInterruption(worker, processState)
-	}
-
-	for cursor.Next(worker.ctx) {
-		if err := ps.dispatchBootstrapDocumentToListener(worker, cursor, processState); err != nil {
-			return err
-		}
-	}
-
-	if err := cursor.Err(); err != nil {
-		return err
-	}
-
-	return ps.finalizeBootstrapAndClearCheckpoint(worker, processState)
-}
-
-type bootstrapProcessState struct {
-	pendingCheckpointID    interface{}
-	pendingCheckpointCount int
-	totalProcessedCount    int
-	pendingCheckpointMutex sync.Mutex
-	bootstrapCompleted     bool
-}
-
-func (ps *partitionStream) saveFinalBootstrapProgressOnInterruption(worker *streamWorker, state *bootstrapProcessState) {
-	logger.Log.Debug("Waiting for in-flight bootstrap events before saving final progress - partitionId: %d", worker.partitionID)
-	worker.inFlightEvents.Wait()
-	logger.Log.Debug("In-flight bootstrap events completed - partitionId: %d", worker.partitionID)
-
-	state.pendingCheckpointMutex.Lock()
-	pendingID := state.pendingCheckpointID
-	totalProcessed := state.totalProcessedCount
-	state.pendingCheckpointMutex.Unlock()
-
-	if !state.bootstrapCompleted && pendingID != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		defer cancel()
-		if err := ps.checkpointManager.SaveBootstrapProgress(ctx, worker.partitionID, pendingID); err != nil {
-			logger.Log.Error(
-				"Failed to save final bootstrap progress on interruption - partitionId: %d, lastId: %v, error: %v",
-				worker.partitionID,
-				pendingID,
-				err,
-			)
-		} else {
-			logger.Log.Debug(
-				"Saved bootstrap progress on interruption - partitionId: %d, lastId: %v, totalProcessed: %d",
-				worker.partitionID,
-				pendingID,
-				totalProcessed,
-			)
-		}
-	}
-}
-
-func (ps *partitionStream) dispatchBootstrapDocumentToListener(
-	worker *streamWorker,
-	cursor connection.Cursor,
-	state *bootstrapProcessState,
-) error {
-	var document bson.M
-	if err := cursor.Decode(&document); err != nil {
-		logger.Log.Error("Error decoding document: %v", err)
-		return nil
-	}
-
-	syntheticEvent := ps.createInsertEventFromDocument(document)
-
-	if err := ps.processBootstrapEvent(worker, syntheticEvent, state); err != nil {
-		if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "worker is stopping") {
-			logger.Log.Debug("Bootstrap event skipped due to shutdown - documentId: %v", syntheticEvent.DocumentKey.ID)
-		} else {
-			logger.Log.Error("Error processing synthetic event - documentId: %v, error: %v", syntheticEvent.DocumentKey.ID, err)
-		}
-		return err
-	}
-
-	return nil
-}
-
-func (ps *partitionStream) processBootstrapEvent(worker *streamWorker, event message.ChangeEvent, state *bootstrapProcessState) error {
-	if err := ps.ensureWorkerActive(worker); err != nil {
-		return err
-	}
-	defer worker.inFlightEvents.Done()
-
-	msg, err := message.NewMessage(event)
-	if err != nil {
-		return err
-	}
-
-	ps.updateMetrics(msg.OperationType)
-	ps.metric.SetLastEventTime(time.Now())
-
-	msg.IsBootstrap = true
-
-	listenerCtx := &ListenerContext{
-		Context:     worker.ctx,
-		Message:     msg,
-		PartitionID: worker.partitionID,
-		IsBootstrap: true,
-		Ack:         ps.createBootstrapAck(worker, event, state),
-	}
-
-	return ps.executeListener(listenerCtx)
-}
-
-func (ps *partitionStream) createInsertEventFromDocument(document bson.M) message.ChangeEvent {
-	now := time.Now().Unix()
-	var t uint32
-	switch {
-	case now < 0:
-		t = 0
-	case now > int64(math.MaxUint32):
-		t = math.MaxUint32
-	default:
-		t = uint32(now)
-	}
-
-	return message.ChangeEvent{
-		OperationType: "insert",
-		DocumentKey: message.DocumentKey{
-			ID: document["_id"],
-		},
-		FullDocument: document,
-		Namespace: message.Namespace{
-			Database:   ps.cfg.MongoDB.Connection.Database,
-			Collection: ps.cfg.MongoDB.Connection.Collection,
-		},
-		ClusterTime: primitive.Timestamp{T: t, I: 1},
-	}
-}
-
-func (ps *partitionStream) finalizeBootstrapAndClearCheckpoint(worker *streamWorker, state *bootstrapProcessState) error {
-	state.pendingCheckpointMutex.Lock()
-	totalProcessed := state.totalProcessedCount
-	state.pendingCheckpointMutex.Unlock()
-
-	logger.Log.Debug("Bootstrap completed - partitionId: %d, totalProcessed: %d", worker.partitionID, totalProcessed)
-	state.bootstrapCompleted = true
-
-	clearCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	defer cancel()
-	if err := ps.checkpointManager.ClearBootstrapProgress(clearCtx, worker.partitionID); err != nil {
-		logger.Log.Error("Failed to clear bootstrap progress - partitionId: %d, error: %v", worker.partitionID, err)
-		return err
-	}
-
-	logger.Log.Debug("Bootstrap progress cleared successfully - partitionId: %d", worker.partitionID)
-	return nil
+	return bson.Timestamp{T: t, I: 1}
 }
 
 func (ps *partitionStream) startAndManageChangeStream(
 	worker *streamWorker,
 	resumeToken []byte,
-	startAtOperationTime *primitive.Timestamp,
+	startAtOperationTime *bson.Timestamp,
+	onProgress func(),
 ) error {
-	if !ps.verifyPartitionOwnership(worker.ctx, worker.partitionID) {
+	if !ps.partitionManager.VerifyPartitionOwnership(worker.ctx, worker.partitionID) {
 		logger.Log.Warn("Partition ownership verification failed before change stream - partitionId: %d", worker.partitionID)
 		return fmt.Errorf("partition %d not owned by this worker before change stream", worker.partitionID)
 	}
@@ -868,111 +706,107 @@ func (ps *partitionStream) startAndManageChangeStream(
 
 	changeStream, err := ps.changeStreamCollection.Watch(worker.ctx, pipeline, opts)
 	if err != nil {
-		if ps.isUnrecoverableResumeError(err) && resumeToken != nil {
-			logger.Log.Warn("Oplog history lost - resume token no longer valid - partitionId: %d, error: %v", worker.partitionID, err)
+		if isUnrecoverableResumeError(err) && (len(resumeToken) > 0 || startAtOperationTime != nil) {
+			logger.Log.Warn("Oplog history lost - resume position no longer valid - partitionId: %d, error: %v", worker.partitionID, err)
 			return ErrOplogHistoryLost
 		}
-
 		return err
 	}
-	defer changeStream.Close(worker.ctx)
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = changeStream.Close(closeCtx)
+		closeCancel()
+	}()
 
-	worker.tokenMutex.Lock()
-	worker.stream = changeStream
-	worker.tokenMutex.Unlock()
-
-	helpersCtx, helpersCancel := context.WithCancel(worker.ctx)
-	defer helpersCancel()
-
-	if ps.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
-		commitTicker := time.NewTicker(ps.cfg.Checkpoint.TokenSaveInterval)
-		defer commitTicker.Stop()
-		go ps.startPeriodicCommit(helpersCtx, worker, commitTicker)
-		defer ps.saveLatestResumeTokenOnInterruption(worker)
+	if onProgress != nil {
+		onProgress()
 	}
 
-	heartbeatTicker := time.NewTicker(ps.cfg.Checkpoint.IdleHeartbeatInterval)
-	defer heartbeatTicker.Stop()
-	go ps.startIdleHeartbeat(helpersCtx, worker, heartbeatTicker)
+	// Register interruption flush BEFORE helper shutdown so LIFO defer stops periodic commit first.
+	if ps.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
+		defer ps.saveLatestResumeTokenOnInterruption(worker)
+
+		helpersCtx, helpersCancel := context.WithCancel(worker.ctx)
+		commitTicker := time.NewTicker(ps.cfg.Checkpoint.TokenSaveInterval)
+		var helpersWG sync.WaitGroup
+		helpersWG.Add(1)
+		go func() {
+			defer helpersWG.Done()
+			ps.startPeriodicCommit(helpersCtx, worker, commitTicker)
+		}()
+		defer func() {
+			helpersCancel()
+			commitTicker.Stop()
+			helpersWG.Wait()
+		}()
+	}
 
 	logger.Log.Debug("Change stream is now listening for partition %d", worker.partitionID)
+	return ps.consumeChangeStreamEvents(worker, changeStream)
+}
 
-	for changeStream.Next(worker.ctx) {
-		worker.tokenMutex.Lock()
-		worker.lastEventTime = time.Now()
-		worker.tokenMutex.Unlock()
+func (ps *partitionStream) consumeChangeStreamEvents(worker *streamWorker, changeStream connection.ChangeStream) error {
+	lastHeartbeatCheck := time.Now()
 
-		var event message.ChangeEvent
-		if err := changeStream.Decode(&event); err != nil {
-			logger.Log.Error("Error decoding change event - partitionId: %d, error: %v", worker.partitionID, err)
+	for {
+		if err := worker.ctx.Err(); err != nil {
+			return err
+		}
+
+		if changeStream.TryNext(worker.ctx) {
+			worker.tokenMutex.Lock()
+			worker.lastEventTime = time.Now()
+			worker.tokenMutex.Unlock()
+
+			var event message.ChangeEvent
+			if err := changeStream.Decode(&event); err != nil {
+				logger.Log.Error("Error decoding change event - partitionId: %d, error: %v", worker.partitionID, err)
+				return fmt.Errorf("decode change event: %w", err)
+			}
+
+			currentToken := changeStream.ResumeToken()
+			if err := ps.processEvent(worker, event, currentToken); err != nil {
+				if errors.Is(err, context.Canceled) || worker.ctx.Err() != nil {
+					return worker.ctx.Err()
+				}
+				logger.Log.Error("Error processing event - partitionId: %d, op: %s, error: %v",
+					worker.partitionID, event.OperationType, err)
+				return err
+			}
 			continue
 		}
 
-		currentToken := changeStream.ResumeToken()
-		if err := ps.processEvent(worker, event, currentToken); err != nil {
-			logger.Log.Error("Error processing event - partitionId: %d, op: %s, error: %v", worker.partitionID, event.OperationType, err)
-			continue
+		if err := changeStream.Err(); err != nil {
+			if isUnrecoverableResumeError(err) {
+				return ErrOplogHistoryLost
+			}
+			return err
 		}
-	}
-
-	return changeStream.Err()
-}
-
-func (ps *partitionStream) saveLatestResumeTokenOnInterruption(worker *streamWorker) {
-	worker.tokenMutex.RLock()
-	lastToken := worker.lastAckedToken
-	lastClusterTime := worker.lastClusterTime
-	worker.tokenMutex.RUnlock()
-
-	if len(lastToken) == 0 {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	defer cancel()
-
-	if err := ps.checkpointManager.SaveResumeToken(ctx, worker.partitionID, lastToken, lastClusterTime); err != nil {
-		logger.Log.Error("Failed to save final resume token on interruption - partitionId: %d, error: %v", worker.partitionID, err)
-	} else {
-		logger.Log.Debug("Saved final resume token on interruption - partitionId: %d", worker.partitionID)
-	}
-}
-
-func (ps *partitionStream) verifyPartitionOwnership(ctx context.Context, partitionID int) bool {
-	partitionsCol := ps.client.Database(ps.cfg.MongoDB.Connection.Database).Collection(ps.getPartitionsCollectionName())
-
-	filter := bson.M{"_id": partitionID}
-	var assignment bson.M
-	err := partitionsCol.FindOne(ctx, filter).Decode(&assignment)
-	if err != nil {
-		logger.Log.Debug("Partition assignment not found - partitionId: %d, error: %v", partitionID, err)
-		return false
-	}
-
-	if workerID, ok := assignment["workerId"].(string); ok {
-		owned := workerID == ps.workerID
-		if !owned {
-			logger.Log.Debug("Partition owned by different worker - partitionId: %d, owner: %s, current: %s", partitionID, workerID, ps.workerID)
+		if err := worker.ctx.Err(); err != nil {
+			return err
 		}
-		return owned
+		if changeStream.ID() == 0 {
+			return errors.New("change stream closed unexpectedly")
+		}
+
+		ps.maybeAdvanceIdleHighwatermark(worker, changeStream, &lastHeartbeatCheck)
 	}
-
-	logger.Log.Debug("Partition assignment invalid format - partitionId: %d", partitionID)
-	return false
-}
-
-func (ps *partitionStream) getPartitionsCollectionName() string {
-	return fmt.Sprintf("%s_%s", ps.cfg.Partition.PartitionsCollection, ps.cfg.Partition.ConsumerGroup)
 }
 
 func (ps *partitionStream) buildChangeStreamOptions(
 	partitionID int,
 	resumeToken []byte,
-	startAtOperationTime *primitive.Timestamp,
-) *options.ChangeStreamOptions {
-	opts := options.ChangeStream().SetFullDocument(options.UpdateLookup)
+	startAtOperationTime *bson.Timestamp,
+) *options.ChangeStreamOptionsBuilder {
+	maxAwait := min(time.Second, ps.cfg.Checkpoint.IdleHeartbeatInterval)
+	if maxAwait <= 0 {
+		maxAwait = time.Second
+	}
+	opts := options.ChangeStream().
+		SetFullDocument(options.UpdateLookup).
+		SetMaxAwaitTime(maxAwait)
 
-	if resumeToken != nil {
+	if len(resumeToken) > 0 {
 		opts.SetResumeAfter(bson.Raw(resumeToken))
 		logger.Log.Info("Resuming from token - partitionId: %d", partitionID)
 	} else if startAtOperationTime != nil {
@@ -983,8 +817,8 @@ func (ps *partitionStream) buildChangeStreamOptions(
 	return opts
 }
 
-func (ps *partitionStream) buildPartitionedChangeStreamPipeline(partitionID int) []bson.D {
-	return []bson.D{
+func (ps *partitionStream) buildPartitionedChangeStreamPipeline(partitionID int) mongo.Pipeline {
+	return mongo.Pipeline{
 		{
 			{Key: "$match", Value: bson.D{
 				{Key: "operationType", Value: bson.D{
@@ -1030,16 +864,28 @@ func (ps *partitionStream) buildPartitioningHashExpression(idField string) bson.
 	}
 }
 
-func (ps *partitionStream) isUnrecoverableResumeError(err error) bool {
+func isUnrecoverableResumeError(err error) bool {
 	if err == nil {
 		return false
+	}
+
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) {
+		switch cmdErr.Code {
+		case mongoErrCodeInvalidResumeToken, mongoErrCodeChangeStreamFatalError, mongoErrCodeChangeStreamHistoryLost:
+			return true
+		}
+		if cmdErr.HasErrorLabel("NonResumableChangeStreamError") {
+			return true
+		}
 	}
 
 	errorStr := err.Error()
 	return strings.Contains(errorStr, "resume token was not found") ||
 		strings.Contains(errorStr, "ChangeStreamFatalError") ||
+		strings.Contains(errorStr, "ChangeStreamHistoryLost") ||
 		strings.Contains(errorStr, "cannot resume stream") ||
-		strings.Contains(errorStr, "resume token") && strings.Contains(errorStr, "invalid")
+		(strings.Contains(errorStr, "resume token") && strings.Contains(errorStr, "invalid"))
 }
 
 func (ps *partitionStream) processEvent(worker *streamWorker, event message.ChangeEvent, resumeToken []byte) error {
@@ -1054,18 +900,22 @@ func (ps *partitionStream) processEvent(worker *streamWorker, event message.Chan
 	}
 
 	ps.updateMetrics(msg.OperationType)
-
 	ps.metric.SetLastEventTime(time.Now())
 
-	cdcLatency := time.Since(msg.EventTime).Milliseconds()
+	cdcLatency := max(0, time.Since(msg.EventTime).Milliseconds())
 	ps.metric.SetCDCLatency(cdcLatency)
+
+	worker.tokenMutex.Lock()
+	worker.nextEventSeq++
+	seq := worker.nextEventSeq
+	worker.tokenMutex.Unlock()
 
 	listenerCtx := &ListenerContext{
 		Context:     worker.ctx,
 		Message:     msg,
 		PartitionID: worker.partitionID,
 		IsBootstrap: false,
-		Ack:         ps.createChangeStreamAck(worker, event, resumeToken),
+		Ack:         ps.createChangeStreamAck(worker, seq, event, resumeToken),
 	}
 
 	return ps.executeListener(listenerCtx)
@@ -1075,7 +925,7 @@ func (ps *partitionStream) ensureWorkerActive(worker *streamWorker) error {
 	worker.stoppingMutex.RLock()
 	if worker.stopping {
 		worker.stoppingMutex.RUnlock()
-		return fmt.Errorf("worker is stopping, skipping event")
+		return errors.New("worker is stopping, skipping event")
 	}
 	worker.inFlightEvents.Add(1)
 	worker.stoppingMutex.RUnlock()
@@ -1096,142 +946,6 @@ func (ps *partitionStream) executeListener(listenerCtx *ListenerContext) error {
 	return listenerErr
 }
 
-func (ps *partitionStream) createChangeStreamAck(worker *streamWorker, event message.ChangeEvent, resumeToken []byte) func() {
-	return func() {
-		if len(resumeToken) == 0 {
-			return
-		}
-
-		worker.tokenMutex.Lock()
-		worker.lastAckedToken = append([]byte(nil), resumeToken...)
-		worker.lastClusterTime = &event.ClusterTime
-		worker.ackedEventCount++
-		ackedCount := worker.ackedEventCount
-		worker.tokenMutex.Unlock()
-
-		worker.commitMutex.Lock()
-		worker.pendingCommitToken = append([]byte(nil), resumeToken...)
-		worker.pendingCommitClusterTime = &event.ClusterTime
-		worker.commitMutex.Unlock()
-
-		if ps.cfg.Checkpoint.Type != config.CheckpointTypeAuto || ackedCount < ps.cfg.Checkpoint.ChangeStreamSaveCount {
-			return
-		}
-
-		worker.tokenMutex.Lock()
-		worker.ackedEventCount = 0
-		worker.tokenMutex.Unlock()
-
-		saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		saveStart := time.Now()
-		err := ps.checkpointManager.SaveResumeToken(
-			saveCtx,
-			worker.partitionID,
-			worker.pendingCommitToken,
-			worker.pendingCommitClusterTime,
-		)
-		cancel()
-
-		saveLatency := time.Since(saveStart).Milliseconds()
-		ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-		if err != nil {
-			logger.Log.Error(
-				"Failed to save checkpoint on batch size - partitionId: %d, error: %v",
-				worker.partitionID,
-				err,
-			)
-			ps.metric.IncCheckpointSaveErrorTotal()
-			return
-		}
-
-		logger.Log.Debug(
-			"Checkpoint saved on batch size - partitionId: %d, batchSize: %d",
-			worker.partitionID,
-			ps.cfg.Checkpoint.ChangeStreamSaveCount,
-		)
-		ps.metric.IncCheckpointSaveTotal()
-		ps.metric.SetLastCheckpointTime(time.Now())
-
-		worker.commitMutex.Lock()
-		worker.pendingCommitToken = nil
-		worker.pendingCommitClusterTime = nil
-		worker.commitMutex.Unlock()
-	}
-}
-
-func (ps *partitionStream) createBootstrapAck(worker *streamWorker, event message.ChangeEvent, state *bootstrapProcessState) func() {
-	return func() {
-		ps.metric.IncBootstrapDocumentTotal()
-
-		state.pendingCheckpointMutex.Lock()
-		state.pendingCheckpointID = event.DocumentKey.ID
-		state.pendingCheckpointCount++
-		state.totalProcessedCount++
-		pendingCount := state.pendingCheckpointCount
-		state.pendingCheckpointMutex.Unlock()
-
-		// Also update worker-level pending checkpoint for rebalance scenarios
-		worker.pendingBootstrapMutex.Lock()
-		worker.pendingBootstrapCheckpointID = event.DocumentKey.ID
-		worker.pendingBootstrapCheckpointCount++
-		worker.pendingBootstrapMutex.Unlock()
-
-		if ps.cfg.Checkpoint.Type != config.CheckpointTypeAuto || pendingCount < ps.cfg.Checkpoint.BootstrapSaveCount {
-			return
-		}
-
-		state.pendingCheckpointMutex.Lock()
-		checkpointID := state.pendingCheckpointID
-		state.pendingCheckpointCount = 0
-		state.pendingCheckpointMutex.Unlock()
-
-		if checkpointID == nil {
-			return
-		}
-
-		saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		saveStart := time.Now()
-		err := ps.checkpointManager.SaveBootstrapProgress(
-			saveCtx,
-			worker.partitionID,
-			checkpointID,
-		)
-		cancel()
-
-		saveLatency := time.Since(saveStart).Milliseconds()
-		ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-		if err != nil {
-			logger.Log.Error(
-				"Failed to save bootstrap checkpoint on batch size - partitionId: %d, error: %v",
-				worker.partitionID,
-				err,
-			)
-			ps.metric.IncCheckpointSaveErrorTotal()
-			return
-		}
-
-		logger.Log.Debug(
-			"Bootstrap checkpoint saved on batch size - partitionId: %d, lastID: %v, batchSize: %d",
-			worker.partitionID,
-			checkpointID,
-			ps.cfg.Checkpoint.BootstrapSaveCount,
-		)
-		ps.metric.IncCheckpointSaveTotal()
-		ps.metric.SetLastCheckpointTime(time.Now())
-
-		// Reset worker-level pending checkpoint count after successful save
-		worker.pendingBootstrapMutex.Lock()
-		worker.pendingBootstrapCheckpointCount = 0
-		worker.pendingBootstrapMutex.Unlock()
-
-		state.pendingCheckpointMutex.Lock()
-		state.pendingCheckpointID = nil
-		state.pendingCheckpointMutex.Unlock()
-	}
-}
-
 func (ps *partitionStream) updateMetrics(opType message.OperationType) {
 	switch opType {
 	case message.OperationInsert:
@@ -1245,321 +959,26 @@ func (ps *partitionStream) updateMetrics(opType message.OperationType) {
 	}
 }
 
-func (ps *partitionStream) startPeriodicBootstrapCommit(
-	ctx context.Context,
-	worker *streamWorker,
-	state *bootstrapProcessState,
-	ticker *time.Ticker,
-) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			state.pendingCheckpointMutex.Lock()
-			checkpointID := state.pendingCheckpointID
-			pendingCount := state.pendingCheckpointCount
-			totalProcessed := state.totalProcessedCount
-			state.pendingCheckpointMutex.Unlock()
-
-			if checkpointID != nil {
-				saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-				saveStart := time.Now()
-				err := ps.checkpointManager.SaveBootstrapProgress(
-					saveCtx,
-					worker.partitionID,
-					checkpointID,
-				)
-				cancel()
-
-				saveLatency := time.Since(saveStart).Milliseconds()
-				ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-				if err != nil {
-					logger.Log.Error(
-						"Failed to save bootstrap checkpoint periodically - partitionId: %d, error: %v",
-						worker.partitionID,
-						err,
-					)
-					ps.metric.IncCheckpointSaveErrorTotal()
-				} else {
-					logger.Log.Debug(
-						"Bootstrap checkpoint saved periodically - partitionId: %d, lastID: %v, pendingCount: %d, totalProcessed: %d",
-						worker.partitionID,
-						checkpointID,
-						pendingCount,
-						totalProcessed,
-					)
-					ps.metric.IncCheckpointSaveTotal()
-					ps.metric.SetLastCheckpointTime(time.Now())
-
-					state.pendingCheckpointMutex.Lock()
-					state.pendingCheckpointID = nil
-					state.pendingCheckpointCount = 0
-					state.pendingCheckpointMutex.Unlock()
-				}
-			}
-		}
-	}
-}
-
-func (ps *partitionStream) startPeriodicCommit(ctx context.Context, worker *streamWorker, ticker *time.Ticker) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			worker.commitMutex.Lock()
-			token := worker.pendingCommitToken
-			clusterTime := worker.pendingCommitClusterTime
-			worker.commitMutex.Unlock()
-
-			if len(token) > 0 || clusterTime != nil {
-				saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-				saveStart := time.Now()
-				err := ps.checkpointManager.SaveResumeToken(
-					saveCtx,
-					worker.partitionID,
-					token,
-					clusterTime,
-				)
-				cancel()
-
-				saveLatency := time.Since(saveStart).Milliseconds()
-				ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-				if err != nil {
-					logger.Log.Error("Failed to save checkpoint periodically - partitionId: %d, error: %v", worker.partitionID, err)
-					ps.metric.IncCheckpointSaveErrorTotal()
-				} else {
-					logger.Log.Debug("Checkpoint saved periodically - partitionId: %d", worker.partitionID)
-					ps.metric.IncCheckpointSaveTotal()
-					ps.metric.SetLastCheckpointTime(time.Now())
-
-					worker.commitMutex.Lock()
-					worker.pendingCommitToken = nil
-					worker.pendingCommitClusterTime = nil
-					worker.commitMutex.Unlock()
-				}
-			}
-		}
-	}
-}
-
-func (ps *partitionStream) startIdleHeartbeat(ctx context.Context, worker *streamWorker, ticker *time.Ticker) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			worker.tokenMutex.RLock()
-			idleDuration := time.Since(worker.lastEventTime)
-			worker.tokenMutex.RUnlock()
-
-			if idleDuration > ps.cfg.Checkpoint.MaxIdleTime {
-				logger.Log.Debug("Stream is idle, updating highwatermark - partitionId: %d, idleDuration: %v", worker.partitionID, idleDuration)
-				if err := ps.updateResumeTokenToHighwatermark(worker); err != nil {
-					logger.Log.Warn("Failed to update highwatermark - partitionId: %d, error: %v", worker.partitionID, err)
-				}
-			}
-		}
-	}
-}
-
-func (ps *partitionStream) updateResumeTokenToHighwatermark(worker *streamWorker) error {
-	worker.tokenMutex.RLock()
-	lastToken := worker.lastAckedToken
-	stream := worker.stream
-	worker.tokenMutex.RUnlock()
-
-	if stream == nil {
-		logger.Log.Debug("Highwatermark update skipped, change stream not initialized yet - partitionId: %d", worker.partitionID)
-		return nil
-	}
-
-	// Primary method: Try to get the highwatermark from the driver's internal state.
-	highwatermarkToken := stream.ResumeToken()
-
-	// Fallback condition: If the driver returns no token or the same old token,
-	// we actively query the server for the latest operation time.
-	if highwatermarkToken == nil || bytes.Equal(lastToken, highwatermarkToken) {
-		logger.Log.Debug(
-			"Highwatermark token is nil or unchanged, falling back to fetching server operation time - partitionId: %d",
-			worker.partitionID,
-		)
-
-		opTime, err := ps.fetchCurrentDbOperationTimeWithRetry(worker.ctx, 3)
-		if err != nil {
-			return fmt.Errorf("fallback failed: could not fetch server operation time: %w", err)
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		defer cancel()
-
-		if err := ps.checkpointManager.SaveResumeToken(ctx, worker.partitionID, nil, opTime); err != nil {
-			return fmt.Errorf("fallback failed: failed to save highwatermark checkpoint with opTime: %w", err)
-		}
-
-		worker.tokenMutex.Lock()
-		worker.lastAckedToken = nil
-		worker.lastClusterTime = opTime
-		worker.lastEventTime = time.Now()
-		worker.tokenMutex.Unlock()
-
-		logger.Log.Debug("Successfully updated highwatermark via fallback method - partitionId: %d", worker.partitionID)
-		return nil
-	}
-
-	// Primary method successful: We received a new, valid token from the driver.
-	ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	defer cancel()
-
-	if err := ps.checkpointManager.SaveResumeToken(ctx, worker.partitionID, highwatermarkToken, nil); err != nil {
-		return fmt.Errorf("failed to save highwatermark checkpoint with new token: %w", err)
-	}
-
-	worker.tokenMutex.Lock()
-	worker.lastAckedToken = highwatermarkToken
-	worker.lastClusterTime = nil
-	worker.lastEventTime = time.Now()
-	worker.tokenMutex.Unlock()
-
-	logger.Log.Debug("Successfully updated highwatermark from driver token - partitionId: %d", worker.partitionID)
-	return nil
-}
-
-func (ps *partitionStream) Commit() {
-	ps.streamsMutex.RLock()
-	defer ps.streamsMutex.RUnlock()
-
-	for _, worker := range ps.activeStreams {
-		worker.commitMutex.Lock()
-		token := worker.pendingCommitToken
-		clusterTime := worker.pendingCommitClusterTime
-		worker.commitMutex.Unlock()
-
-		if len(token) > 0 || clusterTime != nil {
-			saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-			saveStart := time.Now()
-			err := ps.checkpointManager.SaveResumeToken(
-				saveCtx,
-				worker.partitionID,
-				token,
-				clusterTime,
-			)
-			cancel()
-
-			saveLatency := time.Since(saveStart).Milliseconds()
-			ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-			if err != nil {
-				logger.Log.Error("Failed to commit checkpoint - partitionId: %d, error: %v", worker.partitionID, err)
-				ps.metric.IncCheckpointSaveErrorTotal()
-			} else {
-				logger.Log.Debug("Checkpoint committed successfully - partitionId: %d", worker.partitionID)
-				ps.metric.IncCheckpointSaveTotal()
-				ps.metric.SetLastCheckpointTime(time.Now())
-
-				worker.commitMutex.Lock()
-				worker.pendingCommitToken = nil
-				worker.pendingCommitClusterTime = nil
-				worker.commitMutex.Unlock()
-			}
-		}
-	}
-}
-
-func (ps *partitionStream) CommitBootstrap(partitionID int) {
-	ps.streamsMutex.RLock()
-	worker, exists := ps.activeStreams[partitionID]
-	ps.streamsMutex.RUnlock()
-
-	if !exists {
-		logger.Log.Warn("Cannot commit bootstrap - partition not found: %d", partitionID)
-		return
-	}
-
-	bootstrapState := ps.getBootstrapState(worker)
-	if bootstrapState == nil || bootstrapState.bootstrapCompleted {
-		return
-	}
-
-	bootstrapState.pendingCheckpointMutex.Lock()
-	pendingID := bootstrapState.pendingCheckpointID
-	pendingCount := bootstrapState.pendingCheckpointCount
-	bootstrapState.pendingCheckpointMutex.Unlock()
-
-	if pendingID != nil && pendingCount > 0 {
-		saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		defer cancel()
-
-		saveStart := time.Now()
-		err := ps.checkpointManager.SaveBootstrapProgress(saveCtx, partitionID, pendingID)
-		saveLatency := time.Since(saveStart).Milliseconds()
-		ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-		if err != nil {
-			logger.Log.Error("Failed to commit bootstrap checkpoint - partitionId: %d, error: %v", partitionID, err)
-			ps.metric.IncCheckpointSaveErrorTotal()
-		} else {
-			logger.Log.Debug("Bootstrap checkpoint committed - partitionId: %d, documentId: %v, count: %d", partitionID, pendingID, pendingCount)
-			ps.metric.IncCheckpointSaveTotal()
-			ps.metric.SetLastCheckpointTime(time.Now())
-
-			bootstrapState.pendingCheckpointMutex.Lock()
-			bootstrapState.pendingCheckpointID = nil
-			bootstrapState.pendingCheckpointCount = 0
-			bootstrapState.pendingCheckpointMutex.Unlock()
-		}
-	}
-}
-
-func (ps *partitionStream) getBootstrapState(worker *streamWorker) *bootstrapProcessState {
-	worker.bootstrapStateMutex.RLock()
-	defer worker.bootstrapStateMutex.RUnlock()
-	return worker.bootstrapState
-}
-
-func (ps *partitionStream) commitPendingBootstrapFromWorker(worker *streamWorker) {
-	worker.pendingBootstrapMutex.Lock()
-	pendingID := worker.pendingBootstrapCheckpointID
-	pendingCount := worker.pendingBootstrapCheckpointCount
-	worker.pendingBootstrapMutex.Unlock()
-
-	if pendingID == nil || pendingCount == 0 {
-		return
-	}
-
-	saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	defer cancel()
-
-	saveStart := time.Now()
-	err := ps.checkpointManager.SaveBootstrapProgress(saveCtx, worker.partitionID, pendingID)
-	saveLatency := time.Since(saveStart).Milliseconds()
-	ps.metric.SetCheckpointSaveLatency(saveLatency)
-
-	if err != nil {
-		logger.Log.Error("Failed to commit bootstrap checkpoint on rebalance - partitionId: %d, error: %v", worker.partitionID, err)
-		ps.metric.IncCheckpointSaveErrorTotal()
-	} else {
-		logger.Log.Debug("Bootstrap checkpoint committed on rebalance - partitionId: %d, documentId: %v, count: %d", worker.partitionID, pendingID, pendingCount)
-		ps.metric.IncCheckpointSaveTotal()
-		ps.metric.SetLastCheckpointTime(time.Now())
-
-		worker.pendingBootstrapMutex.Lock()
-		worker.pendingBootstrapCheckpointID = nil
-		worker.pendingBootstrapCheckpointCount = 0
-		worker.pendingBootstrapMutex.Unlock()
-	}
-}
-
 func (ps *partitionStream) Stop(ctx context.Context) error {
 	logger.Log.Info("Stopping partition stream")
+	ps.metric.SetReady(false)
 
+	ps.partitionManager.SetBeforeReleaseCallback(nil)
 	ps.partitionManager.SetPartitionsChangedCallback(nil)
+	ps.partitionManager.SetHealthCallback(nil)
 
-	if ps.cancel != nil {
-		ps.cancel()
+	// Mark stopped and halt rebalance monitor BEFORE waiting on ps.wg so no new worker can call ps.wg.Add(1).
+	ps.streamsMutex.Lock()
+	ps.stopped = true
+	ps.streamsMutex.Unlock()
+
+	ps.partitionManager.StopMonitor()
+
+	ps.ctxMu.Lock()
+	cancel := ps.cancel
+	ps.ctxMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 
 	ps.streamsMutex.Lock()
@@ -1575,6 +994,9 @@ func (ps *partitionStream) Stop(ctx context.Context) error {
 	ps.streamsMutex.Unlock()
 
 	timeout := ps.cfg.GracefulShutdownTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 	logger.Log.Info("Waiting for in-flight events to complete (timeout: %v)", timeout)
 
 	inFlightDone := make(chan struct{})
@@ -1585,11 +1007,16 @@ func (ps *partitionStream) Stop(ctx context.Context) error {
 		close(inFlightDone)
 	}()
 
+	inFlightTimer := time.NewTimer(timeout)
 	select {
 	case <-inFlightDone:
+		inFlightTimer.Stop()
 		logger.Log.Info("All in-flight events completed successfully")
-	case <-time.After(timeout):
+	case <-inFlightTimer.C:
 		logger.Log.Warn("Timeout (%v) waiting for in-flight events - some events may be reprocessed on restart", timeout)
+	case <-ctx.Done():
+		inFlightTimer.Stop()
+		logger.Log.Warn("Context cancelled while waiting for in-flight events")
 	}
 
 	workersDone := make(chan struct{})
@@ -1598,14 +1025,26 @@ func (ps *partitionStream) Stop(ctx context.Context) error {
 		close(workersDone)
 	}()
 
+	workersTimer := time.NewTimer(5 * time.Second)
 	select {
 	case <-workersDone:
+		workersTimer.Stop()
 		logger.Log.Info("All stream workers stopped")
-	case <-time.After(5 * time.Second):
+	case <-workersTimer.C:
 		logger.Log.Warn("Timeout waiting for stream workers to stop")
 	case <-ctx.Done():
+		workersTimer.Stop()
 		logger.Log.Warn("Context cancelled while waiting for stream workers to stop")
 	}
+
+	if ps.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
+		for _, worker := range workers {
+			ps.commitPendingBootstrapFromWorker(worker)
+			ps.commitWorkerChangeStream(worker)
+		}
+	}
+	ps.removeWorkersFromMap(workers)
+	ps.metric.SetActivePartitionCount(0)
 
 	if err := ps.partitionManager.Stop(ctx); err != nil {
 		logger.Log.Error("Failed to stop partition manager: %v", err)
@@ -1617,6 +1056,9 @@ func (ps *partitionStream) Stop(ctx context.Context) error {
 }
 
 func (ps *partitionStream) SetEventHandler(handler models.EventHandler) {
+	if handler == nil {
+		handler = models.DefaultEventHandler
+	}
 	ps.eventHandlerMutex.Lock()
 	defer ps.eventHandlerMutex.Unlock()
 	ps.eventHandler = handler

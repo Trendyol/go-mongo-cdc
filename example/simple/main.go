@@ -5,19 +5,24 @@ import (
 	"log"
 	"time"
 
-	"github.com/Trendyol/go-mongo-cdc/logger"
-
 	cdc "github.com/Trendyol/go-mongo-cdc"
 	"github.com/Trendyol/go-mongo-cdc/config"
+	"github.com/Trendyol/go-mongo-cdc/logger"
 	"github.com/Trendyol/go-mongo-cdc/mongo/message"
 	"github.com/Trendyol/go-mongo-cdc/stream"
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	cfg := config.Config{
 		MongoDB: config.MongoDB{
 			Connection: config.Connection{
-				URI:        "localhost:27017",
+				URI:        "mongodb://localhost:27017",
 				Database:   "exampleDB",
 				Collection: "exampleCollection",
 			},
@@ -29,7 +34,7 @@ func main() {
 			Timeouts: config.Timeouts{
 				ConnectTimeoutMS:         30000,
 				ServerSelectionTimeoutMS: 60000,
-				SocketTimeoutMS:          120000,
+				PingTimeoutMS:            10000,
 			},
 		},
 		Metric: config.MetricConfig{
@@ -43,6 +48,7 @@ func main() {
 			BootstrapQueryBatchSize: 5000,
 		},
 		Partition: config.PartitionConfig{
+			ConsumerGroup:          "example-simple",
 			HeartbeatInterval:      10 * time.Second,
 			WorkerTimeout:          90 * time.Second,
 			RebalanceCheckInterval: 10 * time.Second,
@@ -53,13 +59,11 @@ func main() {
 
 	connector, err := cdc.NewConnector(cfg, ProcessChangeEvent)
 	if err != nil {
-		log.Fatal("failed to create connector:", err)
+		return err
 	}
-
 	defer connector.Close()
 
-	ctx := context.Background()
-	connector.Start(ctx)
+	return connector.Start(context.Background())
 }
 
 func ProcessChangeEvent(lc *stream.ListenerContext) error {
@@ -85,6 +89,5 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 	}
 
 	lc.Ack()
-
 	return nil
 }

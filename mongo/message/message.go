@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type OperationType string
@@ -17,27 +16,35 @@ const (
 	OperationReplace OperationType = "replace"
 )
 
+type UpdateDescription struct {
+	UpdatedFields   bson.M   `bson:"updatedFields,omitempty" json:"updatedFields,omitempty"`
+	RemovedFields   []string `bson:"removedFields,omitempty" json:"removedFields,omitempty"`
+	TruncatedArrays []bson.M `bson:"truncatedArrays,omitempty" json:"truncatedArrays,omitempty"`
+}
+
 type Message struct {
-	EventTime     time.Time           `json:"eventTime"`
-	DocumentID    interface{}         `json:"documentId"`
-	FullDocument  bson.M              `json:"fullDocument,omitempty"`
-	OperationType OperationType       `json:"operationType"`
-	Database      string              `json:"database"`
-	Collection    string              `json:"collection"`
-	ClusterTime   primitive.Timestamp `json:"clusterTime"`
-	IsBootstrap   bool                `json:"isBootstrap"`
+	EventTime         time.Time          `json:"eventTime"`
+	DocumentID        any                `json:"documentId"`
+	FullDocument      bson.M             `json:"fullDocument,omitempty"`
+	UpdateDescription *UpdateDescription `json:"updateDescription,omitempty"`
+	OperationType     OperationType      `json:"operationType"`
+	Database          string             `json:"database"`
+	Collection        string             `json:"collection"`
+	ClusterTime       bson.Timestamp     `json:"clusterTime"`
+	IsBootstrap       bool               `json:"isBootstrap"`
 }
 
 type ChangeEvent struct {
-	OperationType string              `bson:"operationType"`
-	DocumentKey   DocumentKey         `bson:"documentKey"`
-	FullDocument  bson.M              `bson:"fullDocument,omitempty"`
-	Namespace     Namespace           `bson:"ns"`
-	ClusterTime   primitive.Timestamp `bson:"clusterTime"`
+	OperationType     string             `bson:"operationType"`
+	DocumentKey       DocumentKey        `bson:"documentKey"`
+	FullDocument      bson.M             `bson:"fullDocument,omitempty"`
+	UpdateDescription *UpdateDescription `bson:"updateDescription,omitempty"`
+	Namespace         Namespace          `bson:"ns"`
+	ClusterTime       bson.Timestamp     `bson:"clusterTime"`
 }
 
 type DocumentKey struct {
-	ID interface{} `bson:"_id"`
+	ID any `bson:"_id"`
 }
 
 type Namespace struct {
@@ -47,12 +54,13 @@ type Namespace struct {
 
 func NewMessage(event ChangeEvent) (Message, error) {
 	msg := Message{
-		OperationType: OperationType(event.OperationType),
-		ClusterTime:   event.ClusterTime,
-		Database:      event.Namespace.Database,
-		Collection:    event.Namespace.Collection,
-		DocumentID:    event.DocumentKey.ID,
-		EventTime:     time.Unix(int64(event.ClusterTime.T), 0),
+		OperationType:     OperationType(event.OperationType),
+		ClusterTime:       event.ClusterTime,
+		Database:          event.Namespace.Database,
+		Collection:        event.Namespace.Collection,
+		DocumentID:        event.DocumentKey.ID,
+		UpdateDescription: event.UpdateDescription,
+		EventTime:         time.Unix(int64(event.ClusterTime.T), 0),
 	}
 
 	switch msg.OperationType {
@@ -82,7 +90,7 @@ func (m Message) IsReplace() bool {
 	return m.OperationType == OperationReplace
 }
 
-func (m Message) GetDocumentID() interface{} {
+func (m Message) GetDocumentID() any {
 	return m.DocumentID
 }
 

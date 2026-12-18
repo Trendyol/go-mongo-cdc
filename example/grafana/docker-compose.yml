@@ -1,13 +1,14 @@
 volumes:
-  prometheus_data: { }
-  grafana_data: { }
-  mongodb_data: { }
+  prometheus_data: {}
+  grafana_data: {}
+  mongodb_data: {}
 
 services:
   go-mongo-cdc:
     build:
       context: ../../
       dockerfile: example/grafana/Dockerfile
+    restart: on-failure
     ports:
       - "8080:8080"
     expose:
@@ -15,11 +16,13 @@ services:
     depends_on:
       mongodb:
         condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
     networks:
       - grafana-network
 
   mongodb:
-    image: mongo:7.0
+    image: mongo:8.0
     container_name: mongodb
     command: mongod --replSet rs0 --bind_ip_all
     ports:
@@ -38,7 +41,7 @@ services:
       start_period: 10s
 
   mongo-init:
-    image: mongo:7.0
+    image: mongo:8.0
     container_name: mongo-init
     depends_on:
       mongodb:
@@ -51,7 +54,7 @@ services:
     entrypoint: ["/bin/bash", "/scripts/setup-simple.sh"]
 
   prometheus:
-    image: prom/prometheus:v2.53.1
+    image: prom/prometheus:v3.2.1
     container_name: prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -69,7 +72,7 @@ services:
       - grafana-network
 
   grafana:
-    image: grafana/grafana:10.0.0
+    image: grafana/grafana:11.6.0
     container_name: grafana
     ports:
       - "3000:3000"

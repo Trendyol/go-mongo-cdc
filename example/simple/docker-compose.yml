@@ -1,7 +1,7 @@
 services:
   # Config Server
   config-server:
-    image: mongo:7.0.15
+    image: mongo:8.0
     container_name: config-server
     command: mongod --configsvr --replSet configReplSet --port 27019 --dbpath /data/db
     volumes:
@@ -11,7 +11,7 @@ services:
     ports:
       - "27019:27019"
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "'db.adminCommand(\"ping\")'", "--port", "27019"]
+      test: ["CMD", "mongosh", "--port", "27019", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -19,7 +19,7 @@ services:
 
   # Shard 1 Replica Set
   shard1-server:
-    image: mongo:7.0.15
+    image: mongo:8.0
     container_name: shard1-server
     command: mongod --shardsvr --replSet shard1ReplSet --port 27018 --dbpath /data/db
     volumes:
@@ -29,7 +29,7 @@ services:
     ports:
       - "27018:27018"
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "'db.adminCommand(\"ping\")'", "--port", "27018"]
+      test: ["CMD", "mongosh", "--port", "27018", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -37,7 +37,7 @@ services:
 
   # Shard 2 Replica Set
   shard2-server:
-    image: mongo:7.0.15
+    image: mongo:8.0
     container_name: shard2-server
     command: mongod --shardsvr --replSet shard2ReplSet --port 27018 --dbpath /data/db
     volumes:
@@ -47,7 +47,7 @@ services:
     ports:
       - "27028:27018"
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "'db.adminCommand(\"ping\")'", "--port", "27018"]
+      test: ["CMD", "mongosh", "--port", "27018", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -55,7 +55,7 @@ services:
 
   # Mongos Router
   mongos:
-    image: mongo:7.0.15
+    image: mongo:8.0
     container_name: mongos
     command: mongos --configdb configReplSet/config-server:27019 --port 27017 --bind_ip_all
     networks:
@@ -73,7 +73,7 @@ services:
 
   # MongoDB setup initialization
   mongo-setup:
-    image: mongo:7.0.15
+    image: mongo:8.0
     container_name: mongo-setup
     restart: on-failure
     networks:
@@ -82,7 +82,7 @@ services:
       - mongos
     volumes:
       - ./scripts:/scripts
-    entrypoint: [ "/scripts/setup.sh" ]
+    entrypoint: ["/scripts/setup.sh"]
 
 networks:
   mongo-network:

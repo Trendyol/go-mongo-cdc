@@ -2,66 +2,102 @@ package metric
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
 
+	"github.com/Trendyol/go-mongo-cdc/config"
+	"github.com/Trendyol/go-mongo-cdc/logger"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type Registry interface {
-	StartMetricsServer(ctx context.Context, port int) error
+	StartMetricsServer(ctx context.Context, cfg config.MetricConfig) error
+	Addr() string
+	PrometheusRegistry() *prometheus.Registry
 }
 
 type registry struct {
-	collector  *Collector
-	registerer prometheus.Registerer
-	server     *http.Server
+	metric    Metric
+	collector *Collector
+	promReg   *prometheus.Registry
+	mu        sync.RWMutex
+	server    *http.Server
+	addr      string
 }
 
 func NewRegistry(m Metric) Registry {
+	promReg := prometheus.NewRegistry()
 	collector := NewCollector(m)
-	prometheus.DefaultRegisterer.MustRegister(collector)
+	promReg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		collector,
+	)
 
 	return &registry{
-		collector:  collector,
-		registerer: prometheus.DefaultRegisterer,
+		metric:    m,
+		collector: collector,
+		promReg:   promReg,
 	}
 }
 
-func (r *registry) StartMetricsServer(ctx context.Context, port int) error {
-	listener, actualPort, err := r.createListener(port)
-	if err != nil {
-		return fmt.Errorf("failed to create listener: %w", err)
+func (r *registry) PrometheusRegistry() *prometheus.Registry {
+	return r.promReg
+}
+
+func (r *registry) Addr() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.addr
+}
+
+func (r *registry) StartMetricsServer(ctx context.Context, cfg config.MetricConfig) error {
+	if cfg.Disabled {
+		<-ctx.Done()
+		return nil
 	}
 
-	if actualPort != port {
-		log.Printf("Warning: Requested port %d was in use, using port %d instead\n", port, actualPort)
+	metricPath := cfg.Path
+	if metricPath == "" {
+		metricPath = "/metrics"
+	}
+	if err := config.ValidateMetricPath(metricPath); err != nil {
+		return fmt.Errorf("invalid metric path: %w", err)
+	}
+
+	bindAddr := net.JoinHostPort(cfg.BindAddress, strconv.Itoa(cfg.Port))
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", bindAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", bindAddr, err)
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle(metricPath, promhttp.HandlerFor(r.promReg, promhttp.HandlerOpts{}))
 
-	mux.HandleFunc("/health", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, err := w.Write([]byte("OK"))
-		if err != nil {
-			return
-		}
+		_, _ = w.Write([]byte("OK"))
 	})
 
-	mux.HandleFunc("/ready", func(w http.ResponseWriter, req *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, err := w.Write([]byte("Ready"))
-		if err != nil {
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		if r.metric.IsReady() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Ready"))
 			return
 		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Not Ready"))
 	})
 
-	r.server = &http.Server{
+	srv := &http.Server{
 		Handler:           mux,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -69,49 +105,43 @@ func (r *registry) StartMetricsServer(ctx context.Context, port int) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	r.mu.Lock()
+	r.server = srv
+	r.addr = listener.Addr().String()
+	r.mu.Unlock()
+
+	logger.Log.Info("Metrics server listening on %s (path=%s)", listener.Addr().String(), metricPath)
+
+	serveErrCh := make(chan error, 1)
 	go func() {
-		log.Printf("Metrics server starting on port %d\n", actualPort)
-		if err := r.server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			errCh <- err
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
 		}
+		close(serveErrCh)
 	}()
 
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := r.server.Shutdown(shutdownCtx); err != nil {
-			log.Printf("Error shutting down metrics server: %v\n", err)
-		}
-	}()
+	clearServer := func() {
+		r.mu.Lock()
+		r.server = nil
+		r.addr = ""
+		r.mu.Unlock()
+	}
 
 	select {
-	case err := <-errCh:
-		return fmt.Errorf("metrics server failed to start: %w", err)
-	case <-time.After(100 * time.Millisecond):
+	case err := <-serveErrCh:
+		clearServer()
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Log.Warn("Error shutting down metrics server: %v", err)
+			_ = srv.Close()
+		}
+		if serveErr := <-serveErrCh; serveErr != nil {
+			logger.Log.Debug("Metrics server stopped with error during shutdown: %v", serveErr)
+		}
+		clearServer()
 		return nil
 	}
-}
-
-func (r *registry) createListener(preferredPort int) (net.Listener, int, error) {
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferredPort))
-	if err == nil {
-		return listener, preferredPort, nil
-	}
-
-	for port := preferredPort + 1; port <= preferredPort+100; port++ {
-		listener, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			return listener, port, nil
-		}
-	}
-
-	listener, err = net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, 0, err
-	}
-
-	actualPort := listener.Addr().(*net.TCPAddr).Port
-	return listener, actualPort, nil
 }

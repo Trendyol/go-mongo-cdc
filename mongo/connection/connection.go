@@ -2,13 +2,19 @@ package connection
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Trendyol/go-mongo-cdc/config"
-
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
-	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 type Client interface {
@@ -40,67 +46,69 @@ func (m *MongoClient) Ping(ctx context.Context) error {
 type Database interface {
 	Collection(name string) Collection
 	CollectionWithReadPref(name string, rp *readpref.ReadPref) Collection
-	RunCommand(ctx context.Context, runCommand interface{}) SingleResult
+	RunCommand(ctx context.Context, runCommand any, opts ...options.Lister[options.RunCmdOptions]) SingleResult
 }
 
 type Collection interface {
-	Watch(ctx context.Context, pipeline interface{}, opts ...*options.ChangeStreamOptions) (ChangeStream, error)
-	FindOne(ctx context.Context, filter interface{}, opts ...*options.FindOneOptions) SingleResult
-	Find(ctx context.Context, filter interface{}, opts ...*options.FindOptions) (Cursor, error)
-	InsertOne(ctx context.Context, document interface{}, opts ...*options.InsertOneOptions) (InsertResult, error)
+	Watch(ctx context.Context, pipeline any, opts ...options.Lister[options.ChangeStreamOptions]) (ChangeStream, error)
+	FindOne(ctx context.Context, filter any, opts ...options.Lister[options.FindOneOptions]) SingleResult
+	Find(ctx context.Context, filter any, opts ...options.Lister[options.FindOptions]) (Cursor, error)
+	InsertOne(ctx context.Context, document any, opts ...options.Lister[options.InsertOneOptions]) (InsertResult, error)
 	UpdateOne(
 		ctx context.Context,
-		filter interface{},
-		update interface{},
-		opts ...*options.UpdateOptions,
+		filter any,
+		update any,
+		opts ...options.Lister[options.UpdateOneOptions],
 	) (UpdateResult, error)
 	UpdateMany(
 		ctx context.Context,
-		filter interface{},
-		update interface{},
-		opts ...*options.UpdateOptions,
+		filter any,
+		update any,
+		opts ...options.Lister[options.UpdateManyOptions],
 	) (UpdateResult, error)
 	FindOneAndUpdate(
 		ctx context.Context,
-		filter interface{},
-		update interface{},
-		opts ...*options.FindOneAndUpdateOptions,
+		filter any,
+		update any,
+		opts ...options.Lister[options.FindOneAndUpdateOptions],
 	) SingleResult
-	DeleteOne(ctx context.Context, filter interface{}, opts ...*options.DeleteOptions) (DeleteResult, error)
-	DeleteMany(ctx context.Context, filter interface{}, opts ...*options.DeleteOptions) (DeleteResult, error)
-	CountDocuments(ctx context.Context, filter interface{}, opts ...*options.CountOptions) (int64, error)
+	DeleteOne(ctx context.Context, filter any, opts ...options.Lister[options.DeleteOneOptions]) (DeleteResult, error)
+	DeleteMany(ctx context.Context, filter any, opts ...options.Lister[options.DeleteManyOptions]) (DeleteResult, error)
+	CountDocuments(ctx context.Context, filter any, opts ...options.Lister[options.CountOptions]) (int64, error)
 	Indexes() IndexView
 }
 
 type ChangeStream interface {
 	Next(ctx context.Context) bool
-	Decode(val interface{}) error
+	TryNext(ctx context.Context) bool
+	Decode(val any) error
 	Err() error
+	ID() int64
 	Close(ctx context.Context) error
 	ResumeToken() []byte
 }
 
 type SingleResult interface {
-	Decode(v interface{}) error
+	Decode(v any) error
 	Err() error
 }
 
 type Cursor interface {
 	Next(ctx context.Context) bool
-	Decode(val interface{}) error
+	Decode(val any) error
 	Close(ctx context.Context) error
 	Err() error
 }
 
 type InsertResult interface {
-	InsertedID() interface{}
+	InsertedID() any
 }
 
 type UpdateResult interface {
 	MatchedCount() int64
 	ModifiedCount() int64
 	UpsertedCount() int64
-	UpsertedID() interface{}
+	UpsertedID() any
 }
 
 type DeleteResult interface {
@@ -108,7 +116,7 @@ type DeleteResult interface {
 }
 
 type IndexView interface {
-	CreateMany(ctx context.Context, models []mongo.IndexModel, opts ...*options.CreateIndexesOptions) ([]string, error)
+	CreateMany(ctx context.Context, models []mongo.IndexModel, opts ...options.Lister[options.CreateIndexesOptions]) ([]string, error)
 }
 
 type mongoDatabaseImpl struct {
@@ -147,45 +155,119 @@ type mongoIndexViewImpl struct {
 	iv mongo.IndexView
 }
 
-func NewMongoClient(cfg config.MongoDB) (Client, error) {
-	ctx := context.Background()
+// NormalizeURI preserves explicit mongodb:// or mongodb+srv:// schemes and prepends mongodb:// otherwise.
+func NormalizeURI(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "mongodb://") || strings.HasPrefix(lower, "mongodb+srv://") {
+		return trimmed
+	}
+	return "mongodb://" + trimmed
+}
 
-	clientOpts := options.Client().ApplyURI("mongodb://" + cfg.Connection.URI)
-	clientOpts.SetRetryWrites(true)
-	clientOpts.SetRetryReads(true)
-	clientOpts.SetReadPreference(readpref.SecondaryPreferred())
+func buildTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // Explicit user-configured TLS option for self-signed clusters.
+	}
+
+	if cfg.CAFile != "" {
+		caPEM, err := os.ReadFile(filepath.Clean(cfg.CAFile))
+		if err != nil {
+			return nil, fmt.Errorf("read TLS CA file %q: %w", cfg.CAFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("parse TLS CA PEM from %q", cfg.CAFile)
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	if cfg.CertKeyFile != "" {
+		pemBytes, err := os.ReadFile(filepath.Clean(cfg.CertKeyFile))
+		if err != nil {
+			return nil, fmt.Errorf("read TLS cert/key file %q: %w", cfg.CertKeyFile, err)
+		}
+		cert, err := tls.X509KeyPair(pemBytes, pemBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse TLS client cert/key from %q: %w", cfg.CertKeyFile, err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsCfg, nil
+}
+
+// NewMongoClient connects to MongoDB using driver v2 and verifies connectivity with a primary ping.
+func NewMongoClient(ctx context.Context, cfg config.MongoDB) (Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	clientOpts := options.Client().
+		SetRetryWrites(true).
+		SetRetryReads(true).
+		SetReadPreference(readpref.Primary()).
+		ApplyURI(NormalizeURI(cfg.Connection.URI))
 
 	if cfg.Connection.Username != "" && cfg.Connection.Password != "" {
+		authSource := cfg.Connection.AuthSource
+		if authSource == "" {
+			authSource = "admin"
+		}
 		clientOpts.SetAuth(options.Credential{
 			Username:   cfg.Connection.Username,
 			Password:   cfg.Connection.Password,
-			AuthSource: "admin",
+			AuthSource: authSource,
 		})
 	}
 
-	clientOpts.SetMaxPoolSize(cfg.ConnectionPool.MaxPoolSize)
-	clientOpts.SetMinPoolSize(cfg.ConnectionPool.MinPoolSize)
-	clientOpts.SetMaxConnIdleTime(time.Duration(cfg.ConnectionPool.MaxIdleTimeMS) * time.Millisecond)
+	tlsCfg, err := buildTLSConfig(cfg.Connection.TLS)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		clientOpts.SetTLSConfig(tlsCfg)
+	}
 
-	clientOpts.SetConnectTimeout(time.Duration(cfg.Timeouts.ConnectTimeoutMS) * time.Millisecond)
-	clientOpts.SetServerSelectionTimeout(time.Duration(cfg.Timeouts.ServerSelectionTimeoutMS) * time.Millisecond)
-	clientOpts.SetSocketTimeout(time.Duration(cfg.Timeouts.SocketTimeoutMS) * time.Millisecond)
+	if cfg.ConnectionPool.MaxPoolSize > 0 {
+		clientOpts.SetMaxPoolSize(cfg.ConnectionPool.MaxPoolSize)
+	}
+	if cfg.ConnectionPool.MinPoolSize > 0 {
+		clientOpts.SetMinPoolSize(cfg.ConnectionPool.MinPoolSize)
+	}
+	if cfg.ConnectionPool.MaxIdleTimeMS > 0 {
+		clientOpts.SetMaxConnIdleTime(time.Duration(cfg.ConnectionPool.MaxIdleTimeMS) * time.Millisecond)
+	}
 
-	client, err := mongo.Connect(ctx, clientOpts)
+	if cfg.Timeouts.ConnectTimeoutMS > 0 {
+		clientOpts.SetConnectTimeout(time.Duration(cfg.Timeouts.ConnectTimeoutMS) * time.Millisecond)
+	}
+	if cfg.Timeouts.ServerSelectionTimeoutMS > 0 {
+		clientOpts.SetServerSelectionTimeout(time.Duration(cfg.Timeouts.ServerSelectionTimeoutMS) * time.Millisecond)
+	}
+
+	client, err := mongo.Connect(clientOpts)
 	if err != nil {
 		return nil, err
 	}
 
-	pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pingTimeout := 10 * time.Second
+	if cfg.Timeouts.PingTimeoutMS > 0 {
+		pingTimeout = time.Duration(cfg.Timeouts.PingTimeoutMS) * time.Millisecond
+	}
+	pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
 	defer pingCancel()
 
 	if err = client.Ping(pingCtx, readpref.Primary()); err != nil {
-		errDisc := client.Disconnect(ctx)
-		if errDisc != nil {
-			return nil, errDisc
-		}
-
-		return nil, err
+		discCtx, discCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		discErr := client.Disconnect(discCtx)
+		discCancel()
+		return nil, errors.Join(err, discErr)
 	}
 
 	return &MongoClient{client: client}, nil
@@ -200,14 +282,18 @@ func (d *mongoDatabaseImpl) CollectionWithReadPref(name string, rp *readpref.Rea
 	return &mongoCollectionImpl{coll: d.db.Collection(name, opts)}
 }
 
-func (d *mongoDatabaseImpl) RunCommand(ctx context.Context, runCommand interface{}) SingleResult {
-	return &mongoSingleResultImpl{sr: d.db.RunCommand(ctx, runCommand)}
+func (d *mongoDatabaseImpl) RunCommand(
+	ctx context.Context,
+	runCommand any,
+	opts ...options.Lister[options.RunCmdOptions],
+) SingleResult {
+	return &mongoSingleResultImpl{sr: d.db.RunCommand(ctx, runCommand, opts...)}
 }
 
 func (c *mongoCollectionImpl) Watch(
 	ctx context.Context,
-	pipeline interface{},
-	opts ...*options.ChangeStreamOptions,
+	pipeline any,
+	opts ...options.Lister[options.ChangeStreamOptions],
 ) (ChangeStream, error) {
 	cs, err := c.coll.Watch(ctx, pipeline, opts...)
 	if err != nil {
@@ -218,16 +304,16 @@ func (c *mongoCollectionImpl) Watch(
 
 func (c *mongoCollectionImpl) FindOne(
 	ctx context.Context,
-	filter interface{},
-	opts ...*options.FindOneOptions,
+	filter any,
+	opts ...options.Lister[options.FindOneOptions],
 ) SingleResult {
 	return &mongoSingleResultImpl{sr: c.coll.FindOne(ctx, filter, opts...)}
 }
 
 func (c *mongoCollectionImpl) Find(
 	ctx context.Context,
-	filter interface{},
-	opts ...*options.FindOptions,
+	filter any,
+	opts ...options.Lister[options.FindOptions],
 ) (Cursor, error) {
 	cursor, err := c.coll.Find(ctx, filter, opts...)
 	if err != nil {
@@ -238,8 +324,8 @@ func (c *mongoCollectionImpl) Find(
 
 func (c *mongoCollectionImpl) InsertOne(
 	ctx context.Context,
-	document interface{},
-	opts ...*options.InsertOneOptions,
+	document any,
+	opts ...options.Lister[options.InsertOneOptions],
 ) (InsertResult, error) {
 	result, err := c.coll.InsertOne(ctx, document, opts...)
 	if err != nil {
@@ -250,9 +336,9 @@ func (c *mongoCollectionImpl) InsertOne(
 
 func (c *mongoCollectionImpl) UpdateOne(
 	ctx context.Context,
-	filter interface{},
-	update interface{},
-	opts ...*options.UpdateOptions,
+	filter any,
+	update any,
+	opts ...options.Lister[options.UpdateOneOptions],
 ) (UpdateResult, error) {
 	result, err := c.coll.UpdateOne(ctx, filter, update, opts...)
 	if err != nil {
@@ -263,8 +349,8 @@ func (c *mongoCollectionImpl) UpdateOne(
 
 func (c *mongoCollectionImpl) DeleteOne(
 	ctx context.Context,
-	filter interface{},
-	opts ...*options.DeleteOptions,
+	filter any,
+	opts ...options.Lister[options.DeleteOneOptions],
 ) (DeleteResult, error) {
 	result, err := c.coll.DeleteOne(ctx, filter, opts...)
 	if err != nil {
@@ -275,8 +361,8 @@ func (c *mongoCollectionImpl) DeleteOne(
 
 func (c *mongoCollectionImpl) DeleteMany(
 	ctx context.Context,
-	filter interface{},
-	opts ...*options.DeleteOptions,
+	filter any,
+	opts ...options.Lister[options.DeleteManyOptions],
 ) (DeleteResult, error) {
 	result, err := c.coll.DeleteMany(ctx, filter, opts...)
 	if err != nil {
@@ -287,9 +373,9 @@ func (c *mongoCollectionImpl) DeleteMany(
 
 func (c *mongoCollectionImpl) UpdateMany(
 	ctx context.Context,
-	filter interface{},
-	update interface{},
-	opts ...*options.UpdateOptions,
+	filter any,
+	update any,
+	opts ...options.Lister[options.UpdateManyOptions],
 ) (UpdateResult, error) {
 	result, err := c.coll.UpdateMany(ctx, filter, update, opts...)
 	if err != nil {
@@ -300,17 +386,17 @@ func (c *mongoCollectionImpl) UpdateMany(
 
 func (c *mongoCollectionImpl) FindOneAndUpdate(
 	ctx context.Context,
-	filter interface{},
-	update interface{},
-	opts ...*options.FindOneAndUpdateOptions,
+	filter any,
+	update any,
+	opts ...options.Lister[options.FindOneAndUpdateOptions],
 ) SingleResult {
 	return &mongoSingleResultImpl{sr: c.coll.FindOneAndUpdate(ctx, filter, update, opts...)}
 }
 
 func (c *mongoCollectionImpl) CountDocuments(
 	ctx context.Context,
-	filter interface{},
-	opts ...*options.CountOptions,
+	filter any,
+	opts ...options.Lister[options.CountOptions],
 ) (int64, error) {
 	return c.coll.CountDocuments(ctx, filter, opts...)
 }
@@ -323,7 +409,11 @@ func (cs *mongoChangeStreamImpl) Next(ctx context.Context) bool {
 	return cs.cs.Next(ctx)
 }
 
-func (cs *mongoChangeStreamImpl) Decode(val interface{}) error {
+func (cs *mongoChangeStreamImpl) TryNext(ctx context.Context) bool {
+	return cs.cs.TryNext(ctx)
+}
+
+func (cs *mongoChangeStreamImpl) Decode(val any) error {
 	return cs.cs.Decode(val)
 }
 
@@ -331,18 +421,25 @@ func (cs *mongoChangeStreamImpl) Err() error {
 	return cs.cs.Err()
 }
 
+func (cs *mongoChangeStreamImpl) ID() int64 {
+	return cs.cs.ID()
+}
+
 func (cs *mongoChangeStreamImpl) Close(ctx context.Context) error {
 	return cs.cs.Close(ctx)
 }
 
 func (cs *mongoChangeStreamImpl) ResumeToken() []byte {
-	if cs.cs.ResumeToken() == nil {
+	tok := cs.cs.ResumeToken()
+	if len(tok) == 0 {
 		return nil
 	}
-	return cs.cs.ResumeToken()
+	out := make([]byte, len(tok))
+	copy(out, tok)
+	return out
 }
 
-func (sr *mongoSingleResultImpl) Decode(v interface{}) error {
+func (sr *mongoSingleResultImpl) Decode(v any) error {
 	return sr.sr.Decode(v)
 }
 
@@ -354,7 +451,7 @@ func (c *mongoCursorImpl) Next(ctx context.Context) bool {
 	return c.cursor.Next(ctx)
 }
 
-func (c *mongoCursorImpl) Decode(val interface{}) error {
+func (c *mongoCursorImpl) Decode(val any) error {
 	return c.cursor.Decode(val)
 }
 
@@ -378,11 +475,11 @@ func (ur *mongoUpdateResultImpl) UpsertedCount() int64 {
 	return ur.ur.UpsertedCount
 }
 
-func (ur *mongoUpdateResultImpl) UpsertedID() interface{} {
+func (ur *mongoUpdateResultImpl) UpsertedID() any {
 	return ur.ur.UpsertedID
 }
 
-func (ir *mongoInsertResultImpl) InsertedID() interface{} {
+func (ir *mongoInsertResultImpl) InsertedID() any {
 	return ir.ir.InsertedID
 }
 
@@ -393,7 +490,7 @@ func (dr *mongoDeleteResultImpl) DeletedCount() int64 {
 func (iv *mongoIndexViewImpl) CreateMany(
 	ctx context.Context,
 	models []mongo.IndexModel,
-	opts ...*options.CreateIndexesOptions,
+	opts ...options.Lister[options.CreateIndexesOptions],
 ) ([]string, error) {
 	return iv.iv.CreateMany(ctx, models, opts...)
 }
