@@ -14,6 +14,59 @@
 * **TLS & SRV Support** - Supports `mongodb://` and `mongodb+srv://` URIs, custom `authSource`, and TLS/mTLS configuration
 * **YAML & JSON Config** - Strict schema decoding with Go duration support (`"10s"`, `"5m"`) and credential redaction on startup logging
 
+## Benchmarks
+
+**50,000** BSON docs (`1,055 B` avg, `50.3 MiB` total), MongoDB `8.0` single-node replica set, Ryzen 9 7945HX 16 vCPU, `Go 1.27.5`, non-`-race`. All rows are 5-run medians comparing unmodified `main` (`8ae3cde`, `mongo-driver v1.17.4`) against this release (`mongo-driver/v2 v2.11.0`). **Active Time** measures from `BeforePartitionStart` to the 50,000th acked event (excluding `main`'s hardcoded 30s startup sleep); **Cold-Start** measures end-to-end from `connector.Start()`.
+
+### Bootstrap Snapshot (`50,000` docs)
+
+| Configuration (`partitions` / `batch` / `cp`) | Active Time | Cold-Start | Throughput | Speedup vs. `main` (`8ae3cde`) | Peak Heap | Total Alloc |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Unmodified `main` (`p=15` / `2500` / `auto`) | 0.871s | 30.973s | 57,415 /s | 1.00× | 80.7 MiB | 252.5 MiB |
+| Unmodified `main` (`p=1` / `2500` / `auto`) | 0.821s | 30.877s | 60,940 /s | 1.06× | 12.5 MiB | 247.3 MiB |
+| Unmodified `main` (`p=4` / `2500` / `auto`) | 0.435s | 30.547s | 115,017 /s | 2.00× | 30.1 MiB | 248.2 MiB |
+| **Default (`p=15` / `2500` / `auto`)** | **0.793s** | **0.863s** | **63,056 /s** | **1.10× (35.9× cold)** | **73.2 MiB** | **177.9 MiB** |
+| Single-partition (`p=1` / `2500` / `auto`) | 0.490s | 0.526s | 101,988 /s | **1.78×** (`1.67×` vs. `main p=1`) | **11.7 MiB** | **176.1 MiB** |
+| **Tuned (`p=4` / `5000` / `auto`)** | **0.399s** | **0.425s** | **125,183 /s** | **2.18× (72.9× cold)** | **65.0 MiB** | **176.3 MiB** |
+
+### Change Stream Replay (`50,000` oplog events)
+
+| Configuration (`partitions` / `saveCount` / `cp`) | Active Time | Cold-Start | Throughput | Speedup vs. `main` (`8ae3cde`) | Peak Heap | Total Alloc |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Unmodified `main` (`p=15` / `500` / `auto`) | 2.803s | 32.918s | 17,839 /s | 1.00× | 131.8 MiB | 326.3 MiB |
+| Unmodified `main` (`p=1` / `500` / `auto`) | 2.059s | 32.092s | 24,283 /s | 1.36× | 64.1 MiB | 323.2 MiB |
+| Unmodified `main` (`p=4` / `500` / `auto`) | 1.213s | 31.257s | 41,237 /s | 2.31× | 129.2 MiB | 324.1 MiB |
+| **Default (`p=15` / `500` / `auto`)** | **2.922s** | **2.987s** | **17,112 /s** | **0.96× (11.0× cold)** | **120.6 MiB** | **228.3 MiB** |
+| Single-partition (`p=1` / `500` / `auto`) | 1.506s | 1.522s | 33,197 /s | **1.86×** (`1.37×` vs. `main p=1`) | **63.7 MiB** | **228.4 MiB** |
+| Single-partition (`p=1` / `manual`) | 1.129s | 1.148s | 44,295 /s | **2.48×** (`1.82×` vs. `main p=1`) | **62.8 MiB** | **227.4 MiB** |
+| **Tuned (`p=4` / `500` / `auto`)** | **1.072s** | **1.152s** | **46,647 /s** | **2.61× (`1.13×` vs. `main p=4`)** | **127.6 MiB** | **228.6 MiB** |
+
+> Direct zero-reflection `bson.Raw` decoding eliminates `mongo-driver/v2`'s per-document 4 KiB `bufio.Reader` and reflection overhead, cutting total heap allocations by **~30%** across every configuration (`176–178 MiB` vs. `247–253 MiB` on bootstrap; `227–229 MiB` vs. `323–326 MiB` on Change Streams) and accelerating in-process BSON event decoding **3.0–3.2×** (`277–287 MB/s`, `45–49 allocs/op` via `make bench`). Replacing `main`'s hardcoded 30s startup sleep with configurable `startupDelay` (default `0s`) reduces cold-start completion time by **11–73×**, while the `$expr`-free `totalPartition: 1` fast path speeds up single-partition bootstrap by **1.67×** (`101,988 /s`, `11.7 MiB` peak heap) and Change Streams by **1.37×** (`33,197 /s`). On a single worker, sizing `totalPartition` to match worker concurrency (`p=4`) avoids 15 redundant MongoDB `$expr` scans, reaching **125,183 /s** on bootstrap (**2.18×**) and **46,647 /s** on Change Streams (**2.61×**).
+
+<details>
+<summary>Additional tuning matrix &amp; in-process microbenchmarks</summary>
+
+| Workload &amp; Configuration | Active Time | Cold-Start | Throughput | Peak Heap | Total Alloc |
+|:---|:---:|:---:|:---:|:---:|:---:|
+| Bootstrap (`p=8` / `2500` / `auto`) | 0.489s | 0.534s | 102,213 /s | 45.3 MiB | 176.8 MiB |
+| Bootstrap (`p=4` / `2500` / `auto`) | 0.442s | 0.472s | 113,186 /s | 30.3 MiB | 176.4 MiB |
+| Bootstrap (`p=1` / `5000` / `auto`) | 0.493s | 0.512s | 101,420 /s | 21.4 MiB | 176.1 MiB |
+| Change Stream (`p=8` / `500` / `auto`) | 1.647s | 1.684s | 30,354 /s | 121.3 MiB | 227.6 MiB |
+| Change Stream (`p=4` / `2500` / `auto`) | 1.072s | 1.105s | 46,630 /s | 127.2 MiB | 227.8 MiB |
+| Change Stream (`p=1` / `2500` / `auto`) | 1.302s | 1.333s | 38,417 /s | 63.5 MiB | 227.7 MiB |
+
+In-process stream hot-path microbenchmarks (`go test -run=^$ -bench=. -benchmem -count=5 ./stream`, 5-run medians):
+
+| Benchmark | ns/op | MB/s | B/op | allocs/op |
+|:---|---:|---:|---:|---:|
+| `BenchmarkProcessChangeEvent_AutoAck` | 605.9 | — | 292 | 4 |
+| `BenchmarkProcessChangeEvent_ManualAck` | 598.7 | — | 292 | 4 |
+| `BenchmarkProcessBootstrapEvent_AutoAck` | 538.2 | — | 228 | 3 |
+| `BenchmarkConsumeChangeStreamEvents_BSONDecode` | 4,124 | 277.4 | 2,736 | 49 |
+| `BenchmarkBootstrapDocumentDispatch_BSONDecode` | 3,482 | 286.9 | 2,536 | 45 |
+
+</details>
+
 ## Installation
 
 ```bash
@@ -277,6 +330,9 @@ make all
 
 # Run only race-enabled unit tests with coverage
 make coverage
+
+# Run in-process stream microbenchmarks
+make bench
 
 # Run live MongoDB replica set integration tests via Docker (default MongoDB 8.0)
 make test-integration

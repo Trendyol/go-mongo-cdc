@@ -30,14 +30,10 @@ type bootstrapProcessState struct {
 func (ps *partitionStream) executeFullBootstrapFlow(
 	worker *streamWorker,
 	existingStartOpTime *bson.Timestamp,
+	initialBootstrapLastID any,
 	onProgress func(),
 ) error {
-	if !ps.partitionManager.VerifyPartitionOwnership(worker.ctx, worker.partitionID) {
-		logger.Log.Warn("Partition ownership verification failed before bootstrap - partitionId: %d", worker.partitionID)
-		return fmt.Errorf("partition %d not owned by this worker during bootstrap verification", worker.partitionID)
-	}
-
-	opTime, err := ps.runBootstrapPhase(worker, existingStartOpTime)
+	opTime, err := ps.runBootstrapPhase(worker, existingStartOpTime, initialBootstrapLastID)
 	if err != nil {
 		return err
 	}
@@ -53,6 +49,7 @@ func (ps *partitionStream) executeFullBootstrapFlow(
 func (ps *partitionStream) runBootstrapPhase(
 	worker *streamWorker,
 	existingStartOpTime *bson.Timestamp,
+	initialBootstrapLastID any,
 ) (*bson.Timestamp, error) {
 	ps.metric.IncBootstrapActive()
 	defer ps.metric.DecBootstrapActive()
@@ -76,7 +73,7 @@ func (ps *partitionStream) runBootstrapPhase(
 		}
 	}
 
-	if err := ps.runBootstrapWithRetries(worker); err != nil {
+	if err := ps.runBootstrapWithRetries(worker, initialBootstrapLastID); err != nil {
 		return nil, fmt.Errorf("bootstrap failed after retries for partition %d: %w", worker.partitionID, err)
 	}
 
@@ -117,7 +114,7 @@ func (ps *partitionStream) getBootstrapProgressWithRetry(ctx context.Context, pa
 	}
 }
 
-func (ps *partitionStream) runBootstrapWithRetries(worker *streamWorker) error {
+func (ps *partitionStream) runBootstrapWithRetries(worker *streamWorker, initialBootstrapLastID any) error {
 	b := backoff.New(backoff.SlowConfig)
 
 	for {
@@ -128,7 +125,12 @@ func (ps *partitionStream) runBootstrapWithRetries(worker *streamWorker) error {
 		attempts := b.Attempts()
 		logger.Log.Debug("Bootstrap attempt %d/%d for partition %d", attempts+1, b.Config.MaxRetries, worker.partitionID)
 
-		err := ps.bootstrapPartition(worker)
+		var err error
+		if attempts == 0 {
+			err = ps.bootstrapPartitionWithLastID(worker, initialBootstrapLastID)
+		} else {
+			err = ps.bootstrapPartition(worker)
+		}
 		if err == nil {
 			logger.Log.Info("Bootstrap successful for partition %d after %d attempt(s)", worker.partitionID, attempts+1)
 			return nil
@@ -160,6 +162,16 @@ func (ps *partitionStream) bootstrapPartition(worker *streamWorker) error {
 		return fmt.Errorf("failed to load bootstrap state for partition %d: %w", worker.partitionID, err)
 	}
 
+	return ps.runBootstrapCursor(worker, filter)
+}
+
+func (ps *partitionStream) bootstrapPartitionWithLastID(worker *streamWorker, bootstrapLastID any) error {
+	logger.Log.Debug("Starting bootstrap for partition %d", worker.partitionID)
+	filter := ps.createBootstrapFilter(worker.partitionID, bootstrapLastID)
+	return ps.runBootstrapCursor(worker, filter)
+}
+
+func (ps *partitionStream) runBootstrapCursor(worker *streamWorker, filter bson.D) error {
 	cursor, err := ps.queryDocumentsForBootstrap(worker, filter)
 	if err != nil {
 		return err
@@ -180,15 +192,19 @@ func (ps *partitionStream) loadBootstrapStateAndCreateFilter(ctx context.Context
 		return nil, err
 	}
 
+	return ps.createBootstrapFilter(partitionID, bootstrapLastID), nil
+}
+
+func (ps *partitionStream) createBootstrapFilter(partitionID int, bootstrapLastID any) bson.D {
 	filter := ps.buildBootstrapPartitionFilter(partitionID)
 	if bootstrapLastID == nil {
 		logger.Log.Info("Starting fresh bootstrap - partitionId: %d", partitionID)
-		return filter, nil
+		return filter
 	}
 
 	filter = append(filter, bson.E{Key: fieldID, Value: bson.M{"$gt": bootstrapLastID}})
 	logger.Log.Info("Resuming bootstrap - partitionId: %d, lastId: %v", partitionID, bootstrapLastID)
-	return filter, nil
+	return filter
 }
 
 func (ps *partitionStream) queryDocumentsForBootstrap(
@@ -258,9 +274,10 @@ func (ps *partitionStream) dispatchBootstrapDocumentToListener(
 		return fmt.Errorf("decode bootstrap document: %w", err)
 	}
 
-	syntheticEvent := ps.createInsertEventFromDocument(document)
+	now := time.Now()
+	syntheticEvent := ps.createInsertEventFromDocument(document, now)
 
-	if err := ps.processBootstrapEvent(worker, syntheticEvent, state); err != nil {
+	if err := ps.processBootstrapEvent(worker, syntheticEvent, state, now); err != nil {
 		if errors.Is(err, context.Canceled) || worker.ctx.Err() != nil {
 			logger.Log.Debug("Bootstrap event skipped due to shutdown - documentId: %v", syntheticEvent.DocumentKey.ID)
 		} else {
@@ -272,7 +289,12 @@ func (ps *partitionStream) dispatchBootstrapDocumentToListener(
 	return nil
 }
 
-func (ps *partitionStream) processBootstrapEvent(worker *streamWorker, event message.ChangeEvent, state *bootstrapProcessState) error {
+func (ps *partitionStream) processBootstrapEvent(
+	worker *streamWorker,
+	event message.ChangeEvent,
+	state *bootstrapProcessState,
+	now time.Time,
+) error {
 	if err := ps.ensureWorkerActive(worker); err != nil {
 		return err
 	}
@@ -284,7 +306,7 @@ func (ps *partitionStream) processBootstrapEvent(worker *streamWorker, event mes
 	}
 
 	ps.updateMetrics(msg.OperationType)
-	ps.metric.SetLastEventTime(time.Now())
+	ps.metric.SetLastEventTime(now)
 	msg.IsBootstrap = true
 
 	worker.pendingBootstrapMutex.Lock()
@@ -303,7 +325,7 @@ func (ps *partitionStream) processBootstrapEvent(worker *streamWorker, event mes
 	return ps.executeListener(listenerCtx)
 }
 
-func (ps *partitionStream) createInsertEventFromDocument(document bson.M) message.ChangeEvent {
+func (ps *partitionStream) createInsertEventFromDocument(document bson.M, now time.Time) message.ChangeEvent {
 	return message.ChangeEvent{
 		OperationType: string(message.OperationInsert),
 		DocumentKey: message.DocumentKey{
@@ -314,7 +336,7 @@ func (ps *partitionStream) createInsertEventFromDocument(document bson.M) messag
 			Database:   ps.cfg.MongoDB.Connection.Database,
 			Collection: ps.cfg.MongoDB.Connection.Collection,
 		},
-		ClusterTime: currentTimestampFallback(),
+		ClusterTime: timestampFromTime(now),
 	}
 }
 

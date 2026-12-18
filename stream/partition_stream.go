@@ -83,11 +83,11 @@ type streamWorker struct {
 	cancel                          context.CancelFunc
 	doneCh                          chan struct{}
 	bootstrapState                  *bootstrapProcessState
-	lastClusterTime                 *bson.Timestamp
-	pendingCommitClusterTime        *bson.Timestamp
 	pendingCommitToken              []byte
 	lastAckedToken                  []byte
 	inFlightEvents                  sync.WaitGroup
+	lastClusterTime                 bson.Timestamp
+	pendingCommitClusterTime        bson.Timestamp
 	nextEventSeq                    uint64
 	lastAckedSeq                    uint64
 	pendingCommitSeq                uint64
@@ -102,11 +102,14 @@ type streamWorker struct {
 	commitMutex                     sync.Mutex
 	saveMutex                       sync.Mutex
 	pendingBootstrapMutex           sync.Mutex
+	hasLastClusterTime              bool
+	hasPendingCommitClusterTime     bool
 	stopping                        bool
 }
 
 type streamStartInfo struct {
 	startAtOperationTime *bson.Timestamp
+	bootstrapLastID      any
 	resumeToken          []byte
 	shouldBootstrap      bool
 }
@@ -470,7 +473,8 @@ func (ps *partitionStream) resetWorkerInMemoryState(worker *streamWorker) {
 
 	worker.tokenMutex.Lock()
 	worker.lastAckedToken = nil
-	worker.lastClusterTime = nil
+	worker.lastClusterTime = bson.Timestamp{}
+	worker.hasLastClusterTime = false
 	worker.ackedEventCount = 0
 	worker.nextEventSeq = 0
 	worker.lastAckedSeq = 0
@@ -478,7 +482,8 @@ func (ps *partitionStream) resetWorkerInMemoryState(worker *streamWorker) {
 
 	worker.commitMutex.Lock()
 	worker.pendingCommitToken = nil
-	worker.pendingCommitClusterTime = nil
+	worker.pendingCommitClusterTime = bson.Timestamp{}
+	worker.hasPendingCommitClusterTime = false
 	worker.pendingCommitSeq = 0
 	worker.commitMutex.Unlock()
 
@@ -578,7 +583,7 @@ func (ps *partitionStream) startOrResumePartitionStream(worker *streamWorker, on
 
 	if startInfo.shouldBootstrap {
 		logger.Log.Info("Starting bootstrap flow for partition %d", worker.partitionID)
-		return ps.executeFullBootstrapFlow(worker, startInfo.startAtOperationTime, onProgress)
+		return ps.executeFullBootstrapFlow(worker, startInfo.startAtOperationTime, startInfo.bootstrapLastID, onProgress)
 	}
 
 	logger.Log.Info("Starting change stream for partition %d", worker.partitionID)
@@ -606,13 +611,16 @@ func (ps *partitionStream) determineStreamStartState(ctx context.Context, partit
 	}
 
 	shouldBootstrap := cp.IsBootstrapping || (len(cp.ResumeToken) == 0 && clusterTime == nil)
+	var bootstrapLastID any
 	if cp.IsBootstrapping {
+		bootstrapLastID = cp.BootstrapLastID
 		logger.Log.Info("Found incomplete bootstrap, will continue - partitionId: %d, lastId: %v", partitionID, cp.BootstrapLastID)
 	}
 
 	return &streamStartInfo{
 		resumeToken:          cp.ResumeToken,
 		startAtOperationTime: clusterTime,
+		bootstrapLastID:      bootstrapLastID,
 		shouldBootstrap:      shouldBootstrap,
 	}, nil
 }
@@ -677,17 +685,21 @@ func (ps *partitionStream) fetchCurrentDbOperationTimeWithRetry(ctx context.Cont
 }
 
 func currentTimestampFallback() bson.Timestamp {
-	now := time.Now().Unix()
-	var t uint32
+	return timestampFromTime(time.Now())
+}
+
+func timestampFromTime(t time.Time) bson.Timestamp {
+	sec := t.Unix()
+	var ts uint32
 	switch {
-	case now < 0:
-		t = 0
-	case now > int64(math.MaxUint32):
-		t = math.MaxUint32
+	case sec < 0:
+		ts = 0
+	case sec > int64(math.MaxUint32):
+		ts = math.MaxUint32
 	default:
-		t = uint32(now)
+		ts = uint32(sec)
 	}
-	return bson.Timestamp{T: t, I: 1}
+	return bson.Timestamp{T: ts, I: 1}
 }
 
 func (ps *partitionStream) startAndManageChangeStream(
@@ -754,10 +766,6 @@ func (ps *partitionStream) consumeChangeStreamEvents(worker *streamWorker, chang
 		}
 
 		if changeStream.TryNext(worker.ctx) {
-			worker.tokenMutex.Lock()
-			worker.lastEventTime = time.Now()
-			worker.tokenMutex.Unlock()
-
 			var event message.ChangeEvent
 			if err := changeStream.Decode(&event); err != nil {
 				logger.Log.Error("Error decoding change event - partitionId: %d, error: %v", worker.partitionID, err)
@@ -818,14 +826,18 @@ func (ps *partitionStream) buildChangeStreamOptions(
 }
 
 func (ps *partitionStream) buildPartitionedChangeStreamPipeline(partitionID int) mongo.Pipeline {
-	return mongo.Pipeline{
-		{
-			{Key: "$match", Value: bson.D{
-				{Key: "operationType", Value: bson.D{
-					{Key: "$in", Value: bson.A{"insert", "update", "delete", "replace"}},
-				}},
+	opMatch := bson.D{
+		{Key: "$match", Value: bson.D{
+			{Key: "operationType", Value: bson.D{
+				{Key: "$in", Value: bson.A{"insert", "update", "delete", "replace"}},
 			}},
-		},
+		}},
+	}
+	if ps.cfg.Partition.TotalPartition <= 1 {
+		return mongo.Pipeline{opMatch}
+	}
+	return mongo.Pipeline{
+		opMatch,
 		{
 			{Key: "$match", Value: bson.D{
 				{Key: "$expr", Value: bson.D{
@@ -843,6 +855,9 @@ func (ps *partitionStream) buildPartitionedChangeStreamPipeline(partitionID int)
 }
 
 func (ps *partitionStream) buildBootstrapPartitionFilter(partitionID int) bson.D {
+	if ps.cfg.Partition.TotalPartition <= 1 {
+		return bson.D{}
+	}
 	return bson.D{
 		{Key: "$expr", Value: bson.D{
 			{Key: "$eq", Value: bson.A{
@@ -899,13 +914,15 @@ func (ps *partitionStream) processEvent(worker *streamWorker, event message.Chan
 		return err
 	}
 
+	now := time.Now()
 	ps.updateMetrics(msg.OperationType)
-	ps.metric.SetLastEventTime(time.Now())
+	ps.metric.SetLastEventTime(now)
 
-	cdcLatency := max(0, time.Since(msg.EventTime).Milliseconds())
+	cdcLatency := max(0, now.Sub(msg.EventTime).Milliseconds())
 	ps.metric.SetCDCLatency(cdcLatency)
 
 	worker.tokenMutex.Lock()
+	worker.lastEventTime = now
 	worker.nextEventSeq++
 	seq := worker.nextEventSeq
 	worker.tokenMutex.Unlock()

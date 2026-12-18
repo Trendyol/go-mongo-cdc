@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-mongo-cdc/config"
+	"github.com/Trendyol/go-mongo-cdc/mongo/message"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
@@ -453,6 +455,16 @@ func (cs *mongoChangeStreamImpl) TryNext(ctx context.Context) bool {
 }
 
 func (cs *mongoChangeStreamImpl) Decode(val any) error {
+	if len(cs.cs.Current) > 0 {
+		switch dst := val.(type) {
+		case bson.Unmarshaler:
+			return dst.UnmarshalBSON(cs.cs.Current)
+		case *bson.M:
+			return message.UnmarshalDocument(cs.cs.Current, dst)
+		default:
+			return bson.Unmarshal(cs.cs.Current, val)
+		}
+	}
 	return cs.cs.Decode(val)
 }
 
@@ -491,6 +503,16 @@ func (c *mongoCursorImpl) Next(ctx context.Context) bool {
 }
 
 func (c *mongoCursorImpl) Decode(val any) error {
+	if len(c.cursor.Current) > 0 {
+		switch dst := val.(type) {
+		case *bson.M:
+			return message.UnmarshalDocument(c.cursor.Current, dst)
+		case bson.Unmarshaler:
+			return dst.UnmarshalBSON(c.cursor.Current)
+		default:
+			return bson.Unmarshal(c.cursor.Current, val)
+		}
+	}
 	return c.cursor.Decode(val)
 }
 

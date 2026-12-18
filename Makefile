@@ -11,7 +11,7 @@ KIND ?= kind
 KIND_CLUSTER ?= go-mongo-cdc-e2e
 K8S_CDC_IMAGE ?= go-mongo-cdc-k8s-e2e:local
 
-.PHONY: all fmt vet lint lint-changed test coverage start-mongo stop-mongo test-integration test-k8s-e2e tidy clean golangci-lint
+.PHONY: all fmt vet lint lint-changed test bench coverage start-mongo stop-mongo test-integration test-k8s-e2e tidy clean golangci-lint
 
 all: fmt vet lint test
 
@@ -51,6 +51,9 @@ lint-changed: golangci-lint
 
 test:
 	go test -race -count=1 ./...
+
+bench:
+	go test -run=^$$ -bench=. -benchmem ./stream
 
 coverage:
 	go test -race -coverprofile=coverage.out -covermode=atomic ./...

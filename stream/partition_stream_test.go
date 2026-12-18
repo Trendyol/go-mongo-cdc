@@ -719,8 +719,8 @@ func TestStartAndManageChangeStream_EventsHighwatermarkAndUnexpectedClose(t *tes
 	if err := ps.updateResumeTokenToHighwatermark(worker, &fakeChangeStream{tokens: [][]byte{[]byte("t3")}, idx: 1}); err != nil {
 		t.Fatalf("updateResumeTokenToHighwatermark fallback failed: %v", err)
 	}
-	if worker.lastAckedToken != nil || worker.lastClusterTime == nil {
-		t.Errorf("expected nil token and non-nil clusterTime after highwatermark fallback")
+	if worker.lastAckedToken != nil || !worker.hasLastClusterTime {
+		t.Errorf("expected nil token and recorded clusterTime after highwatermark fallback")
 	}
 	if len(worker.pendingCommitToken) != 0 {
 		t.Errorf("expected stale pendingCommitToken cleared after highwatermark advance, got %q", worker.pendingCommitToken)
@@ -777,7 +777,7 @@ func TestRunBootstrapPhase_ScopesBootstrapActiveAndReusesStartOpTime(t *testing.
 	worker := &streamWorker{partitionID: 0, ctx: context.Background()}
 
 	// Fresh bootstrap persists opTime and clears bootstrap_active on exit.
-	opTime, err := ps.runBootstrapPhase(worker, nil)
+	opTime, err := ps.runBootstrapPhase(worker, nil, nil)
 	if err != nil {
 		t.Fatalf("fresh runBootstrapPhase failed: %v", err)
 	}
@@ -791,7 +791,7 @@ func TestRunBootstrapPhase_ScopesBootstrapActiveAndReusesStartOpTime(t *testing.
 	// Resumed bootstrap reuses persisted opTime without overwriting it.
 	existing := bson.Timestamp{T: 1600000000, I: 3}
 	savedCT = bson.Timestamp{}
-	resumedOpTime, err := ps.runBootstrapPhase(worker, &existing)
+	resumedOpTime, err := ps.runBootstrapPhase(worker, &existing, nil)
 	if err != nil {
 		t.Fatalf("resumed runBootstrapPhase failed: %v", err)
 	}
@@ -828,5 +828,29 @@ func TestManualCheckpointMode_DoesNotAutoCommitOnStop(t *testing.T) {
 	}
 	if len(cpMgr.savedTokens) != 0 {
 		t.Fatalf("manual checkpoint mode auto-committed %d tokens during Stop()", len(cpMgr.savedTokens))
+	}
+}
+
+func TestPartitionFilterAndPipeline_SingleVsMultiPartition(t *testing.T) {
+	singleCfg := testConfig()
+	singleCfg.Partition.TotalPartition = 1
+	singlePS := &partitionStream{cfg: singleCfg}
+
+	if got := singlePS.buildBootstrapPartitionFilter(0); len(got) != 0 {
+		t.Fatalf("single-partition bootstrap filter should be empty, got %v", got)
+	}
+	if got := singlePS.buildPartitionedChangeStreamPipeline(0); len(got) != 1 {
+		t.Fatalf("single-partition pipeline should have 1 $match stage, got %d", len(got))
+	}
+
+	multiCfg := testConfig()
+	multiCfg.Partition.TotalPartition = 4
+	multiPS := &partitionStream{cfg: multiCfg}
+
+	if got := multiPS.buildBootstrapPartitionFilter(2); len(got) != 1 || got[0].Key != "$expr" {
+		t.Fatalf("multi-partition bootstrap filter should contain $expr, got %v", got)
+	}
+	if got := multiPS.buildPartitionedChangeStreamPipeline(2); len(got) != 2 {
+		t.Fatalf("multi-partition pipeline should have 2 $match stages, got %d", len(got))
 	}
 }
