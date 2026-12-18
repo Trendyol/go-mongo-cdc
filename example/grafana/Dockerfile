@@ -1,21 +1,17 @@
-FROM golang:1.24-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /project
-
 COPY . .
 
 WORKDIR /project/example/grafana
-
 RUN go mod download
-RUN CGO_ENABLED=0 go build -a -o example main.go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o example .
 
-FROM alpine:3.17.0@sha256:8914eb54f968791faf6a8638949e480fef81e697984fba772b3976835194c6d4
-
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /app
-
-RUN apk --no-cache add ca-certificates
-
-USER nobody
-COPY --from=builder --chown=nobody:nobody /project/example/grafana/example .
+COPY --from=builder /project/example/grafana/example ./example
+USER 65532:65532
 
 ENTRYPOINT ["./example"]

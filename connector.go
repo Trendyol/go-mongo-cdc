@@ -2,15 +2,13 @@ package cdc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/sync/errgroup"
 
 	"github.com/Trendyol/go-mongo-cdc/config"
 	"github.com/Trendyol/go-mongo-cdc/logger"
@@ -18,15 +16,16 @@ import (
 	"github.com/Trendyol/go-mongo-cdc/models"
 	"github.com/Trendyol/go-mongo-cdc/mongo/connection"
 	"github.com/Trendyol/go-mongo-cdc/stream"
-	"github.com/go-playground/errors"
+	"golang.org/x/sync/errgroup"
 )
 
 type Connector interface {
-	Start(ctx context.Context)
+	Start(ctx context.Context) error
 	Close()
 	Commit()
 	CommitBootstrap(partitionID int)
 	SetEventHandler(handler models.EventHandler)
+	MetricsAddr() string
 }
 
 type connector struct {
@@ -35,12 +34,15 @@ type connector struct {
 	mongoClient        connection.Client
 	metricInstance     metric.Metric
 	cancelCh           chan os.Signal
+	startDone          chan struct{}
 	workerID           string
 	cfg                config.Config
 
-	once   sync.Once
-	closed bool
-	mu     sync.Mutex
+	startCancel context.CancelFunc
+	once        sync.Once
+	mu          sync.Mutex
+	started     bool
+	closed      bool
 }
 
 func NewConnectorWithConfigFile(
@@ -48,44 +50,45 @@ func NewConnectorWithConfigFile(
 	configFilePath string,
 	listenerFunc stream.ListenerFunc,
 ) (Connector, error) {
-	var cfg config.Config
-	var err error
-
-	if strings.HasSuffix(configFilePath, ".json") {
-		cfg, err = config.ReadConfigJSON(configFilePath)
-	}
-
-	if strings.HasSuffix(configFilePath, ".yml") || strings.HasSuffix(configFilePath, ".yaml") {
-		cfg, err = config.ReadConfigYAML(configFilePath)
-	}
-
+	cfg, err := config.ReadConfigFile(configFilePath)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewConnector(cfg, listenerFunc)
+	return NewConnectorWithContext(ctx, cfg, listenerFunc)
 }
 
 func NewConnector(cfg config.Config, listenerFunc stream.ListenerFunc) (Connector, error) {
+	return NewConnectorWithContext(context.Background(), cfg, listenerFunc)
+}
+
+func NewConnectorWithContext(
+	ctx context.Context,
+	cfg config.Config,
+	listenerFunc stream.ListenerFunc,
+) (Connector, error) {
+	if listenerFunc == nil {
+		return nil, errors.New("listener function is required")
+	}
+
 	cfg.SetDefault()
 	if err := cfg.Validate(); err != nil {
-		return nil, errors.Wrap(err, "config validation")
+		return nil, fmt.Errorf("config validation: %w", err)
+	}
+
+	if err := logger.InitDefaultLoggerIfUnset(cfg.Logger.LogLevel); err != nil {
+		return nil, fmt.Errorf("initialize logger: %w", err)
 	}
 	cfg.Print()
 
-	logger.InitDefaultLogger(cfg.Logger.LogLevel)
-
-	mongoClient, err := connection.NewMongoClient(cfg.MongoDB)
+	mongoClient, err := connection.NewMongoClient(ctx, cfg.MongoDB)
 	if err != nil {
 		return nil, err
 	}
 
 	m := metric.NewMetric(cfg.MongoDB.Connection.Database, cfg.MongoDB.Connection.Collection)
-
 	workerID := generateWorkerID()
-
 	partitionStream := stream.NewPartitionStream(mongoClient, cfg, m, listenerFunc, workerID)
-
 	prometheusRegistry := metric.NewRegistry(m)
 
 	return &connector{
@@ -99,29 +102,51 @@ func NewConnector(cfg config.Config, listenerFunc stream.ListenerFunc) (Connecto
 	}, nil
 }
 
-func (c *connector) Start(ctx context.Context) {
+func (c *connector) Start(ctx context.Context) error {
 	logger.Log.Info("Starting MongoDB change stream connector - workerId: %s", c.workerID)
 
-	ctx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	startDone := make(chan struct{})
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		cancel()
+		return errors.New("connector is already closed")
+	}
+	if c.started {
+		c.mu.Unlock()
+		cancel()
+		return errors.New("connector has already been started")
+	}
+	c.started = true
+	c.startCancel = cancel
+	c.startDone = startDone
+	c.mu.Unlock()
+
+	defer close(startDone)
 	defer cancel()
 
 	if c.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
-		signal.Notify(c.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT, syscall.SIGQUIT)
+		signal.Notify(c.cancelCh, syscall.SIGTERM, syscall.SIGINT)
+		defer signal.Stop(c.cancelCh)
 	}
 
-	g, gCtx := errgroup.WithContext(ctx)
+	g, gCtx := errgroup.WithContext(runCtx)
 
 	g.Go(func() error {
 		if err := c.stream.Start(gCtx); err != nil {
-			logger.Log.Error("Failed to start partition stream: %v", err)
+			if !errors.Is(err, context.Canceled) {
+				logger.Log.Error("Partition stream exited with error: %v", err)
+			}
 			return err
 		}
 		return nil
 	})
 
 	g.Go(func() error {
-		if err := c.prometheusRegistry.StartMetricsServer(gCtx, c.cfg.Metric.Port); err != nil {
-			logger.Log.Warn("Metrics server could not start (port %d may be in use): %v - continuing without metrics", c.cfg.Metric.Port, err)
+		if err := c.prometheusRegistry.StartMetricsServer(gCtx, c.cfg.Metric); err != nil {
+			logger.Log.Warn("Metrics server stopped (port %d): %v - continuing without metrics", c.cfg.Metric.Port, err)
 			<-gCtx.Done()
 		}
 		return nil
@@ -135,50 +160,74 @@ func (c *connector) Start(ctx context.Context) {
 				cancel()
 				return context.Canceled
 			case <-gCtx.Done():
-				logger.Log.Debug("Context cancelled: %v", gCtx.Err())
 				return gCtx.Err()
 			}
 		})
 	}
 
-	if err := g.Wait(); err != nil && err != context.Canceled {
-		logger.Log.Error("Connector shutting down due to an error: %v", err)
+	waitErr := g.Wait()
+	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+		logger.Log.Error("Connector shutting down due to an error: %v", waitErr)
 	} else {
 		logger.Log.Info("Connector shutting down gracefully")
+		waitErr = nil
 	}
 
 	if c.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
-		c.Close()
+		c.closeOnce()
 	}
+	return waitErr
 }
 
 func (c *connector) Close() {
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.startCancel
+	startDone := c.startDone
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	if startDone != nil {
+		waitBudget := max(10*time.Second, c.cfg.GracefulShutdownTimeout+10*time.Second)
+		timer := time.NewTimer(waitBudget)
+		select {
+		case <-startDone:
+			timer.Stop()
+		case <-timer.C:
+			logger.Log.Warn("Timed out waiting for Start() to exit during Close()")
+		}
+	}
+
+	c.closeOnce()
+}
+
+func (c *connector) closeOnce() {
 	c.once.Do(func() {
 		c.mu.Lock()
-		defer c.mu.Unlock()
+		c.closed = true
+		c.mu.Unlock()
 
 		logger.Log.Info("Closing connections")
-
-		if c.closed {
-			logger.Log.Debug("Already closed, skipping cleanup")
-			return
-		}
-
-		c.closed = true
 
 		if c.cfg.Checkpoint.Type == config.CheckpointTypeAuto {
 			signal.Stop(c.cancelCh)
 		}
 
-		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		streamTimeout := max(30*time.Second, c.cfg.GracefulShutdownTimeout+20*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), streamTimeout)
+		defer stopCancel()
 
-		if err := c.stream.Stop(closeCtx); err != nil {
+		if err := c.stream.Stop(stopCtx); err != nil {
 			logger.Log.Error("Failed to stop stream: %v", err)
 		}
 
 		logger.Log.Info("Closing mongo client")
-		if err := c.mongoClient.Close(closeCtx); err != nil {
+		discCtx, discCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer discCancel()
+		if err := c.mongoClient.Close(discCtx); err != nil {
 			logger.Log.Error("Failed to close mongo client: %v", err)
 		}
 
@@ -201,4 +250,8 @@ func (c *connector) CommitBootstrap(partitionID int) {
 
 func (c *connector) SetEventHandler(handler models.EventHandler) {
 	c.stream.SetEventHandler(handler)
+}
+
+func (c *connector) MetricsAddr() string {
+	return c.prometheusRegistry.Addr()
 }

@@ -1,0 +1,191 @@
+name: Integration
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      mongodb_version:
+        description: "MongoDB version to test"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - "all"
+          - "7.0"
+          - "8.0"
+      run_docker:
+        description: "Run Docker replica set integration tests"
+        required: false
+        default: true
+        type: boolean
+      run_k8s_e2e:
+        description: "Run Kubernetes E2E lifecycle integration tests (kind)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan Integration Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.set-matrix.outputs.versions }}
+    steps:
+      - name: Determine MongoDB versions
+        id: set-matrix
+        env:
+          SELECTED_VERSION: ${{ inputs.mongodb_version }}
+        run: |
+          case "$SELECTED_VERSION" in
+            ""|"all")
+              echo 'versions=["7.0","8.0"]' >> "$GITHUB_OUTPUT"
+              ;;
+            "7.0"|"8.0")
+              echo "versions=[\"${SELECTED_VERSION}\"]" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unsupported mongodb_version input: ${SELECTED_VERSION}"
+              exit 1
+              ;;
+          esac
+
+  mongodb-integration:
+    name: MongoDB ${{ matrix.mongodb_version }} Integration
+    needs: [plan]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_docker }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mongodb_version: ${{ fromJson(needs.plan.outputs.versions) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Start MongoDB ${{ matrix.mongodb_version }} replica set
+        env:
+          MONGO_VERSION: ${{ matrix.mongodb_version }}
+        run: ./scripts/start_mongo.sh --version "$MONGO_VERSION"
+
+      - name: Run integration tests
+        run: go test -v -race -tags=integration -count=1 -run TestIntegration .
+
+      - name: Stop MongoDB container
+        if: always()
+        run: ./scripts/stop_mongo.sh
+
+  kubernetes-e2e:
+    name: Kubernetes E2E (MongoDB ${{ matrix.mongodb_version }})
+    needs: [plan]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_k8s_e2e }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mongodb_version: ${{ fromJson(needs.plan.outputs.versions) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          df -h /
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/k8s/go.sum
+
+      - name: Verify dependencies
+        run: |
+          go mod download
+          go mod verify
+          (cd test/k8s && go mod download && go mod verify)
+
+      - name: Install kind
+        env:
+          KIND_VERSION: v0.33.0
+          KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64" -o "$HOME/.local/bin/kind"
+          echo "${KIND_SHA256}  $HOME/.local/bin/kind" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build E2E image
+        run: |
+          docker build --provenance=false --sbom=false -f test/k8s/Dockerfile -t go-mongo-cdc-k8s-e2e:local .
+          docker builder prune -af
+
+      - name: Create kind cluster and load images
+        env:
+          MONGO_VERSION: ${{ matrix.mongodb_version }}
+        run: |
+          kind create cluster --name go-mongo-cdc-e2e --kubeconfig /tmp/kind-kubeconfig --wait 120s
+          kind load docker-image go-mongo-cdc-k8s-e2e:local --name go-mongo-cdc-e2e
+          docker image rm -f go-mongo-cdc-k8s-e2e:local
+          docker exec go-mongo-cdc-e2e-control-plane crictl pull "docker.io/library/mongo:${MONGO_VERSION}"
+          df -h /
+
+      - name: Run Kubernetes E2E lifecycle tests
+        env:
+          KUBECONFIG: /tmp/kind-kubeconfig
+          K8S_REQUIRE_CLUSTER: 'true'
+          MONGO_VERSION: ${{ matrix.mongodb_version }}
+          K8S_CDC_IMAGE: go-mongo-cdc-k8s-e2e:local
+        run: |
+          cd test/k8s
+          go test -v -race -tags=k8s_e2e -count=1 -timeout=15m -run TestK8sE2E .
+
+      - name: Cleanup kind cluster
+        if: always()
+        run: |
+          kind delete cluster --name go-mongo-cdc-e2e || true
+          rm -f /tmp/kind-kubeconfig
