@@ -54,7 +54,7 @@ services:
     entrypoint: ["/bin/bash", "/scripts/setup-simple.sh"]
 
   prometheus:
-    image: prom/prometheus:v3.2.1
+    image: prom/prometheus:v3.17.0
     container_name: prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
