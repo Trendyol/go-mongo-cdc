@@ -49,17 +49,14 @@
       ],
       "title": "CDC Latency",
       "description": "Latency between event creation in MongoDB and processing by CDC.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 3,
-          "format": "ms",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -87,17 +84,14 @@
       ],
       "title": "Listener Latency",
       "description": "Pure listener function execution time (business logic only). Excludes CDC framework overhead.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 3,
-          "format": "ms",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -125,16 +119,13 @@
       ],
       "title": "Event Lag",
       "description": "Time elapsed since the last event. High values indicate CDC has stopped or slowed down.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "s",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -196,17 +187,14 @@
       ],
       "title": "Operations Rate (per minute)",
       "description": "Number of operations processed per minute (Insert, Update, Replace, Delete). Shows CDC throughput.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 2,
-          "format": "ops",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "opm",
+          "decimals": 2
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -234,17 +222,14 @@
       ],
       "title": "Checkpoint Save Latency",
       "description": "Time to save resume token to MongoDB. High values may indicate MongoDB performance issues.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 3,
-          "format": "ms",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -284,17 +269,14 @@
       ],
       "title": "Checkpoint Operations (per minute)",
       "description": "Checkpoint save operations per minute. Shows success and error rates.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 2,
-          "format": "ops",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "opm",
+          "decimals": 2
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -322,16 +304,13 @@
       ],
       "title": "Time Since Last Checkpoint",
       "description": "Time elapsed since last checkpoint. Should be periodic according to checkpoint interval.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "s",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -352,25 +331,21 @@
             "uid": "PE4E52330B67298A4"
           },
           "editorMode": "code",
-          "expr": "go_mongo_cdc_active_partition_count",
+          "expr": "go_mongo_cdc_active_partitions",
           "format": "time_series",
           "refId": "A"
         }
       ],
       "title": "Active Partition Count",
       "description": "Number of active partitions assigned to this worker. Used for load balancing.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "decimals": 0,
-          "format": "short",
-          "min": "0",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -421,16 +396,13 @@
       ],
       "title": "Partition Operations (Total)",
       "description": "Partition acquire and release operations. Shows load balancing activity between workers.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -481,16 +453,13 @@
       ],
       "title": "Change Stream Errors (Total)",
       "description": "Change stream errors and restart count. High values may indicate MongoDB connection issues.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -518,16 +487,13 @@
       ],
       "title": "Listener Errors",
       "description": "Number of errors in the listener function. Indicates business logic errors.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -555,16 +521,13 @@
       ],
       "title": "Bootstrap Documents",
       "description": "Total number of documents processed during bootstrap. Reads existing data from collection on initial startup.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -592,65 +555,13 @@
       ],
       "title": "Bootstrap Active",
       "description": "Indicates if bootstrap is active (1=active, 0=completed). Switches to change stream after bootstrap completes.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
-        {
-          "show": true
-        }
-      ]
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PE4E52330B67298A4"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 56
-      },
-      "id": 16,
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PE4E52330B67298A4"
-          },
-          "editorMode": "code",
-          "expr": "go_mongo_cdc_mongodb_connections_active",
-          "format": "time_series",
-          "legendFormat": "Active",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PE4E52330B67298A4"
-          },
-          "editorMode": "code",
-          "expr": "go_mongo_cdc_mongodb_connections_available",
-          "format": "time_series",
-          "legendFormat": "Available",
-          "refId": "B"
-        }
-      ],
-      "title": "MongoDB Connections",
-      "description": "MongoDB connection pool status. Active: connections in use, Available: connections available.",
-      "type": "graph",
-      "yaxes": [
-        {
-          "format": "short",
-          "show": true
-        },
-        {
-          "show": true
-        }
-      ]
+        "overrides": []
+      }
     },
     {
       "datasource": {
@@ -682,7 +593,9 @@
       "options": {
         "reduceOptions": {
           "values": false,
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         },
         "text": {}
       },
@@ -694,7 +607,7 @@
     }
   ],
   "refresh": "10s",
-  "schemaVersion": 38,
+  "schemaVersion": 40,
   "style": "dark",
   "tags": [],
   "templating": {
