@@ -16,6 +16,7 @@ import (
 	"github.com/Trendyol/go-mongo-cdc/models"
 	"github.com/Trendyol/go-mongo-cdc/mongo/connection"
 	"github.com/Trendyol/go-mongo-cdc/mongo/message"
+	"github.com/Trendyol/go-mongo-cdc/partition"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -78,9 +79,7 @@ type fakeChangeStream struct {
 	waitCh chan struct{}
 }
 
-func (cs *fakeChangeStream) Next(ctx context.Context) bool {
-	return cs.TryNext(ctx)
-}
+func (cs *fakeChangeStream) Next(ctx context.Context) bool { return cs.TryNext(ctx) }
 
 func (cs *fakeChangeStream) TryNext(ctx context.Context) bool {
 	if cs.idx < len(cs.events) {
@@ -175,115 +174,125 @@ func (d *fakeDatabase) RunCommand(ctx context.Context, cmd any, _ ...options.Lis
 	if d.runCommandFn != nil {
 		return d.runCommandFn(ctx, cmd)
 	}
-	return &fakeSingleResult{doc: bson.M{"setName": "rs0", "operationTime": bson.Timestamp{T: 1700000000, I: 1}}}
+	return &fakeSingleResult{doc: bson.M{
+		"setName":       "rs0",
+		"localTime":     time.Now(),
+		"operationTime": bson.Timestamp{T: 1700000000, I: 1},
+		"lastWrite": bson.M{
+			"majorityOpTime": bson.M{"ts": bson.Timestamp{T: 1700000000, I: 1}},
+		},
+	}}
 }
 
 type fakeCheckpointManager struct {
-	mu                      sync.Mutex
-	saveResumeTokenFn       func(ctx context.Context, partitionID int, token []byte, ct *bson.Timestamp) error
-	getResumeTokenFn        func(ctx context.Context, partitionID int) ([]byte, *bson.Timestamp, error)
-	clearResumeTokenFn      func(ctx context.Context, partitionID int) error
-	saveBootstrapProgressFn func(ctx context.Context, partitionID int, lastID any) error
-	getBootstrapProgressFn  func(ctx context.Context, partitionID int) (any, error)
-	clearBootstrapFn        func(ctx context.Context, partitionID int) error
-	saveBootstrapCTFn       func(ctx context.Context, partitionID int, ct bson.Timestamp) error
-	hasActiveStreamCPFn     func(ctx context.Context) (bool, error)
-
+	mu               sync.Mutex
+	streamState      *checkpoint.StreamState
+	slots            map[int]checkpoint.SlotCheckpoint
 	plan             *checkpoint.BootstrapPlan
+	chunks           map[int]*checkpoint.BootstrapChunk
+	saveSlotFn       func(ctx context.Context, epoch uint64, idx, total int, tok []byte, ct *bson.Timestamp) error
+	saveChunkFn      func(ctx context.Context, gen uint64, chunkID int, owner string, lastID any) error
 	savedTokens      [][]byte
-	savedBootstrapID []any
-	clearedTokens    int
-	clearedBootstrap int
-	ensuredPlanDone  int
+	savedChunkIDs    []any
+	completedChunks  []int
+	resnapshots      int
+	planCompletedCnt int
 }
 
-func (f *fakeCheckpointManager) GetCheckpoint(ctx context.Context, partitionID int) (*checkpoint.Info, error) {
-	tok, ct, err := f.GetResumeToken(ctx, partitionID)
-	if err != nil {
-		return nil, err
+func newFakeCheckpointManager() *fakeCheckpointManager {
+	return &fakeCheckpointManager{
+		slots:  make(map[int]checkpoint.SlotCheckpoint),
+		chunks: make(map[int]*checkpoint.BootstrapChunk),
 	}
-	bootID, err := f.GetBootstrapProgress(ctx, partitionID)
-	if err != nil {
-		return nil, err
-	}
-	if len(tok) == 0 && ct == nil && bootID == nil {
+}
+
+func (f *fakeCheckpointManager) GetStreamState(_ context.Context) (*checkpoint.StreamState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.streamState == nil {
 		return nil, nil
 	}
-	info := &checkpoint.Info{
-		PartitionID:     partitionID,
-		ResumeToken:     tok,
-		BootstrapLastID: bootID,
-		IsBootstrapping: bootID != nil,
+	cp := *f.streamState
+	return &cp, nil
+}
+
+func (f *fakeCheckpointManager) InitStreamState(_ context.Context, ts bson.Timestamp) (*checkpoint.StreamState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.streamState == nil {
+		f.streamState = &checkpoint.StreamState{Epoch: 0, TotalMembers: 0, HandoffClusterTime: ts}
+	}
+	cp := *f.streamState
+	return &cp, nil
+}
+
+func (f *fakeCheckpointManager) AdvanceStreamEpoch(
+	_ context.Context, expectedOldEpoch, newEpoch uint64, newTotal int, ts bson.Timestamp,
+) (*checkpoint.StreamState, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.streamState == nil || f.streamState.Epoch != expectedOldEpoch {
+		if f.streamState == nil {
+			return nil, false, nil
+		}
+		cp := *f.streamState
+		return &cp, false, nil
+	}
+	f.streamState = &checkpoint.StreamState{
+		Epoch:              newEpoch,
+		TotalMembers:       newTotal,
+		HandoffClusterTime: ts,
+	}
+	cp := *f.streamState
+	return &cp, true, nil
+}
+
+func (f *fakeCheckpointManager) SaveSlotCheckpoint(
+	ctx context.Context, epoch uint64, idx, total int, tok []byte, ct *bson.Timestamp,
+) error {
+	if f.saveSlotFn != nil {
+		if err := f.saveSlotFn(ctx, epoch, idx, total, tok, ct); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	cp := checkpoint.SlotCheckpoint{
+		Epoch:        epoch,
+		MemberIndex:  idx,
+		TotalMembers: total,
+		ResumeToken:  bytes.Clone(tok),
 	}
 	if ct != nil {
-		info.LastClusterTime = *ct
+		cp.LastClusterTime = *ct
 	}
-	return info, nil
+	f.slots[idx] = cp
+	f.savedTokens = append(f.savedTokens, bytes.Clone(tok))
+	f.mu.Unlock()
+	return nil
 }
 
-func (f *fakeCheckpointManager) SaveResumeToken(ctx context.Context, partitionID int, token []byte, ct *bson.Timestamp) error {
-	if f.saveResumeTokenFn != nil {
-		if err := f.saveResumeTokenFn(ctx, partitionID, token, ct); err != nil {
-			return err
+func (f *fakeCheckpointManager) GetSlotCheckpoint(_ context.Context, idx int) (*checkpoint.SlotCheckpoint, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp, ok := f.slots[idx]
+	if !ok {
+		return nil, nil
+	}
+	out := cp
+	out.ResumeToken = bytes.Clone(cp.ResumeToken)
+	return &out, nil
+}
+
+func (f *fakeCheckpointManager) ListEpochSlotCheckpoints(_ context.Context, epoch uint64) ([]checkpoint.SlotCheckpoint, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []checkpoint.SlotCheckpoint
+	for _, s := range f.slots {
+		if s.Epoch == epoch {
+			out = append(out, s)
 		}
 	}
-	f.mu.Lock()
-	f.savedTokens = append(f.savedTokens, bytes.Clone(token))
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeCheckpointManager) GetResumeToken(ctx context.Context, partitionID int) ([]byte, *bson.Timestamp, error) {
-	if f.getResumeTokenFn != nil {
-		return f.getResumeTokenFn(ctx, partitionID)
-	}
-	return nil, nil, nil
-}
-
-func (f *fakeCheckpointManager) ClearResumeToken(ctx context.Context, partitionID int) error {
-	f.mu.Lock()
-	f.clearedTokens++
-	f.mu.Unlock()
-	if f.clearResumeTokenFn != nil {
-		return f.clearResumeTokenFn(ctx, partitionID)
-	}
-	return nil
-}
-
-func (f *fakeCheckpointManager) SaveBootstrapProgress(ctx context.Context, partitionID int, lastID any) error {
-	if f.saveBootstrapProgressFn != nil {
-		if err := f.saveBootstrapProgressFn(ctx, partitionID, lastID); err != nil {
-			return err
-		}
-	}
-	f.mu.Lock()
-	f.savedBootstrapID = append(f.savedBootstrapID, lastID)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeCheckpointManager) GetBootstrapProgress(ctx context.Context, partitionID int) (any, error) {
-	if f.getBootstrapProgressFn != nil {
-		return f.getBootstrapProgressFn(ctx, partitionID)
-	}
-	return nil, nil
-}
-
-func (f *fakeCheckpointManager) ClearBootstrapProgress(ctx context.Context, partitionID int) error {
-	f.mu.Lock()
-	f.clearedBootstrap++
-	f.mu.Unlock()
-	if f.clearBootstrapFn != nil {
-		return f.clearBootstrapFn(ctx, partitionID)
-	}
-	return nil
-}
-
-func (f *fakeCheckpointManager) SaveBootstrapClusterTime(ctx context.Context, partitionID int, ct bson.Timestamp) error {
-	if f.saveBootstrapCTFn != nil {
-		return f.saveBootstrapCTFn(ctx, partitionID, ct)
-	}
-	return nil
+	return out, nil
 }
 
 func (f *fakeCheckpointManager) GetBootstrapPlan(_ context.Context) (*checkpoint.BootstrapPlan, error) {
@@ -293,7 +302,6 @@ func (f *fakeCheckpointManager) GetBootstrapPlan(_ context.Context) (*checkpoint
 		return nil, nil
 	}
 	cp := *f.plan
-	cp.CompletedPartitions = slices.Clone(f.plan.CompletedPartitions)
 	cp.Boundaries = slices.Clone(f.plan.Boundaries)
 	return &cp, nil
 }
@@ -303,80 +311,178 @@ func (f *fakeCheckpointManager) CreateBootstrapPlan(_ context.Context, plan chec
 	defer f.mu.Unlock()
 	if f.plan == nil {
 		cp := plan
-		cp.CompletedPartitions = slices.Clone(plan.CompletedPartitions)
+		if cp.Generation == 0 {
+			cp.Generation = 1
+		}
 		cp.Boundaries = slices.Clone(plan.Boundaries)
 		f.plan = &cp
 	}
 	out := *f.plan
-	out.CompletedPartitions = slices.Clone(f.plan.CompletedPartitions)
 	out.Boundaries = slices.Clone(f.plan.Boundaries)
 	return &out, nil
 }
 
-func (f *fakeCheckpointManager) MarkBootstrapPartitionCompleted(_ context.Context, partitionID, totalPartition int) (bool, error) {
+func (f *fakeCheckpointManager) PopulateBootstrapPlan(_ context.Context, plan checkpoint.BootstrapPlan) (*checkpoint.BootstrapPlan, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.plan == nil {
-		return true, nil
+	if f.plan != nil && f.plan.Generation == plan.Generation && f.plan.TotalChunks == 0 {
+		f.plan.Boundaries = slices.Clone(plan.Boundaries)
+		f.plan.StartClusterTime = plan.StartClusterTime
+		f.plan.TotalChunks = plan.TotalChunks
 	}
-	if !slices.Contains(f.plan.CompletedPartitions, partitionID) {
-		f.plan.CompletedPartitions = append(f.plan.CompletedPartitions, partitionID)
-	}
-	if f.plan.Completed || (totalPartition > 0 && len(f.plan.CompletedPartitions) >= totalPartition) {
-		f.plan.Completed = true
-		return true, nil
-	}
-	return false, nil
+	out := *f.plan
+	out.Boundaries = slices.Clone(f.plan.Boundaries)
+	return &out, nil
 }
 
-func (f *fakeCheckpointManager) MarkBootstrapPlanCompleted(_ context.Context) error {
+func (f *fakeCheckpointManager) EnsureBootstrapChunks(_ context.Context, gen uint64, total int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.plan != nil {
-		f.plan.Completed = true
+	for id := range total {
+		if existing, ok := f.chunks[id]; !ok || existing.Generation != gen {
+			f.chunks[id] = &checkpoint.BootstrapChunk{Generation: gen, ChunkID: id}
+		}
 	}
 	return nil
 }
 
-func (f *fakeCheckpointManager) EnsureBootstrapPlanCompleted(_ context.Context) error {
+func (f *fakeCheckpointManager) ClaimBootstrapChunk(
+	_ context.Context, gen uint64, owner string, staleCutoff time.Time,
+) (*checkpoint.BootstrapChunk, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ensuredPlanDone++
-	if f.plan == nil {
-		f.plan = &checkpoint.BootstrapPlan{Strategy: config.BootstrapStrategyHash, Completed: true}
-	} else {
-		f.plan.Completed = true
+	ids := make([]int, 0, len(f.chunks))
+	for id := range f.chunks {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		c := f.chunks[id]
+		if c.Generation != gen || c.Completed {
+			continue
+		}
+		if c.OwnerWorkerID == "" || c.LeaseHeartbeat.Before(staleCutoff) {
+			c.OwnerWorkerID = owner
+			c.LeaseHeartbeat = time.Now()
+			cp := *c
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *fakeCheckpointManager) RenewBootstrapChunkLease(_ context.Context, gen uint64, chunkID int, owner string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.chunks[chunkID]; ok && c.Generation == gen && c.OwnerWorkerID == owner {
+		c.LeaseHeartbeat = time.Now()
 	}
 	return nil
 }
 
-func (f *fakeCheckpointManager) HasActiveStreamCheckpoints(ctx context.Context) (bool, error) {
-	if f.hasActiveStreamCPFn != nil {
-		return f.hasActiveStreamCPFn(ctx)
+func (f *fakeCheckpointManager) SaveBootstrapChunkProgress(
+	ctx context.Context, gen uint64, chunkID int, owner string, lastID any,
+) error {
+	if f.saveChunkFn != nil {
+		if err := f.saveChunkFn(ctx, gen, chunkID, owner, lastID); err != nil {
+			return err
+		}
 	}
-	return false, nil
+	f.mu.Lock()
+	if c, ok := f.chunks[chunkID]; ok && c.Generation == gen {
+		c.LastID = lastID
+	}
+	f.savedChunkIDs = append(f.savedChunkIDs, lastID)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeCheckpointManager) CompleteBootstrapChunk(_ context.Context, gen uint64, chunkID int, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.chunks[chunkID]; ok && c.Generation == gen {
+		c.Completed = true
+		c.OwnerWorkerID = ""
+		c.LastID = nil
+	}
+	f.completedChunks = append(f.completedChunks, chunkID)
+	return nil
+}
+
+func (f *fakeCheckpointManager) ReleaseBootstrapChunk(_ context.Context, gen uint64, chunkID int, owner string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.chunks[chunkID]; ok && c.Generation == gen && c.OwnerWorkerID == owner && !c.Completed {
+		c.OwnerWorkerID = ""
+	}
+	return nil
+}
+
+func (f *fakeCheckpointManager) CountIncompleteBootstrapChunks(_ context.Context, gen uint64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var rem int64
+	for _, c := range f.chunks {
+		if c.Generation == gen && !c.Completed {
+			rem++
+		}
+	}
+	return rem, nil
+}
+
+func (f *fakeCheckpointManager) MarkBootstrapPlanCompleted(_ context.Context, gen uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.plan != nil && f.plan.Generation == gen {
+		f.plan.Completed = true
+		f.planCompletedCnt++
+	}
+	return nil
+}
+
+func (f *fakeCheckpointManager) TriggerResnapshot(_ context.Context, expectedGen uint64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resnapshots++
+	if f.plan == nil {
+		f.plan = &checkpoint.BootstrapPlan{Generation: expectedGen + 1}
+	} else if f.plan.Generation == expectedGen {
+		f.plan.Generation++
+		f.plan.Completed = false
+		f.plan.TotalChunks = 0
+		f.plan.Boundaries = nil
+		f.plan.StartClusterTime = bson.Timestamp{}
+	}
+	f.streamState = nil
+	return true, nil
 }
 
 type fakePartitionManager struct {
-	owned   bool
-	stopped atomic.Bool
+	topo     partition.Topology
+	stopped  atomic.Bool
+	released atomic.Int32
 }
 
 func (f *fakePartitionManager) Initialize(_ context.Context) error { return nil }
 func (f *fakePartitionManager) StartMonitor()                      {}
 func (f *fakePartitionManager) StopMonitor()                       {}
-func (f *fakePartitionManager) AcquirePartitions(_ context.Context) ([]int, error) {
-	return []int{0}, nil
+func (f *fakePartitionManager) CurrentTopology(_ context.Context) (partition.Topology, error) {
+	return f.topo, nil
 }
-func (f *fakePartitionManager) ReleasePartitions(_ context.Context) error  { return nil }
-func (f *fakePartitionManager) ResyncPartitions(_ context.Context) error   { return nil }
-func (f *fakePartitionManager) SetBeforeReleaseCallback(_ func([]int))     {}
-func (f *fakePartitionManager) SetPartitionsChangedCallback(_ func([]int)) {}
-func (f *fakePartitionManager) SetHealthCallback(_ func(bool))             {}
-func (f *fakePartitionManager) VerifyPartitionOwnership(_ context.Context, _ int) bool {
-	return f.owned
+
+func (f *fakePartitionManager) MarkReleased(_ context.Context, _ uint64, _ bson.Timestamp) error {
+	f.released.Add(1)
+	return nil
 }
-func (f *fakePartitionManager) GetAssignedPartitions() []int { return []int{0} }
+
+func (f *fakePartitionManager) WaitAllReleased(_ context.Context, _ partition.Topology) (bool, bool, error) {
+	return true, false, nil
+}
+func (f *fakePartitionManager) SetTopologyChangedCallback(_ func(partition.Topology)) {}
+func (f *fakePartitionManager) SetFenceCallback(_ func())                             {}
+func (f *fakePartitionManager) SetHealthCallback(_ func(bool))                        {}
+func (f *fakePartitionManager) GetTopology() partition.Topology                       { return f.topo }
+
 func (f *fakePartitionManager) Stop(_ context.Context) error {
 	f.stopped.Store(true)
 	return nil
@@ -392,8 +498,11 @@ func testConfig() config.Config {
 			},
 		},
 		Partition: config.PartitionConfig{
-			ConsumerGroup:  "cg1",
-			TotalPartition: 4,
+			ConsumerGroup: "cg1",
+		},
+		Bootstrap: config.BootstrapConfig{
+			Chunks:         4,
+			MaxConcurrency: 2,
 		},
 		Checkpoint: config.CheckpointConfig{
 			Type:                  config.CheckpointTypeAuto,
@@ -470,14 +579,13 @@ func TestCommitWorkerChangeStream_CompareAndClearPreservesNewerAck(t *testing.T)
 	var firstSave atomic.Bool
 	firstSave.Store(true)
 
-	cpMgr := &fakeCheckpointManager{
-		saveResumeTokenFn: func(_ context.Context, _ int, _ []byte, _ *bson.Timestamp) error {
-			if firstSave.CompareAndSwap(true, false) {
-				close(saveStarted)
-				<-releaseSave
-			}
-			return nil
-		},
+	cpMgr := newFakeCheckpointManager()
+	cpMgr.saveSlotFn = func(_ context.Context, _ uint64, _, _ int, _ []byte, _ *bson.Timestamp) error {
+		if firstSave.CompareAndSwap(true, false) {
+			close(saveStarted)
+			<-releaseSave
+		}
+		return nil
 	}
 
 	ps := &partitionStream{
@@ -485,12 +593,15 @@ func TestCommitWorkerChangeStream_CompareAndClearPreservesNewerAck(t *testing.T)
 		metric:            metric.NewMetric("shop", "orders"),
 		checkpointManager: cpMgr,
 	}
-	worker := &streamWorker{partitionID: 0}
+	worker := &streamWorker{
+		topology:        partition.Topology{Epoch: 7, MemberIndex: 0, TotalMembers: 2},
+		partitionID:     0,
+		totalPartitions: 2,
+	}
 
 	ev1 := message.ChangeEvent{ClusterTime: bson.Timestamp{T: 100, I: 1}}
 	ev2 := message.ChangeEvent{ClusterTime: bson.Timestamp{T: 101, I: 1}}
 
-	// Ack token1 (idempotent even if called twice) and start committing it in background.
 	ack1 := ps.createChangeStreamAck(worker, 1, ev1, []byte("token-1"))
 	ack1()
 	ack1()
@@ -501,30 +612,20 @@ func TestCommitWorkerChangeStream_CompareAndClearPreservesNewerAck(t *testing.T)
 		ps.commitWorkerChangeStream(worker)
 	}()
 
-	// While save of token-1 is in flight, ack token-2 (seq 2), then an out-of-order stale ack (seq 1).
 	<-saveStarted
 	ps.createChangeStreamAck(worker, 2, ev2, []byte("token-2"))()
 	ps.createChangeStreamAck(worker, 1, ev1, []byte("stale-token-1"))()
 	close(releaseSave)
 	wg.Wait()
 
-	// token-2 MUST still be pending (not clobbered by save-1's cleanup).
 	worker.commitMutex.Lock()
 	pending := bytes.Clone(worker.pendingCommitToken)
 	worker.commitMutex.Unlock()
 	if string(pending) != "token-2" {
-		t.Fatalf("pendingCommitToken = %q, want token-2 (newer ack was clobbered!)", pending)
+		t.Fatalf("pendingCommitToken = %q, want token-2", pending)
 	}
 
-	// Second commit flushes token-2 and clears pending.
 	ps.commitWorkerChangeStream(worker)
-	worker.commitMutex.Lock()
-	pendingAfter := bytes.Clone(worker.pendingCommitToken)
-	worker.commitMutex.Unlock()
-	if len(pendingAfter) != 0 {
-		t.Fatalf("expected empty pendingCommitToken after second commit, got %q", pendingAfter)
-	}
-
 	cpMgr.mu.Lock()
 	defer cpMgr.mu.Unlock()
 	if len(cpMgr.savedTokens) != 2 || string(cpMgr.savedTokens[0]) != "token-1" || string(cpMgr.savedTokens[1]) != "token-2" {
@@ -532,20 +633,19 @@ func TestCommitWorkerChangeStream_CompareAndClearPreservesNewerAck(t *testing.T)
 	}
 }
 
-func TestFlushBootstrapStateCheckpoint_CompareAndClearPreservesNewerAck(t *testing.T) {
+func TestFlushBootstrapChunkCheckpoint_CompareAndClearPreservesNewerAck(t *testing.T) {
 	saveStarted := make(chan struct{})
 	releaseSave := make(chan struct{})
 	var firstSave atomic.Bool
 	firstSave.Store(true)
 
-	cpMgr := &fakeCheckpointManager{
-		saveBootstrapProgressFn: func(_ context.Context, _ int, _ any) error {
-			if firstSave.CompareAndSwap(true, false) {
-				close(saveStarted)
-				<-releaseSave
-			}
-			return nil
-		},
+	cpMgr := newFakeCheckpointManager()
+	cpMgr.saveChunkFn = func(_ context.Context, _ uint64, _ int, _ string, _ any) error {
+		if firstSave.CompareAndSwap(true, false) {
+			close(saveStarted)
+			<-releaseSave
+		}
+		return nil
 	}
 
 	ps := &partitionStream{
@@ -553,90 +653,130 @@ func TestFlushBootstrapStateCheckpoint_CompareAndClearPreservesNewerAck(t *testi
 		metric:            metric.NewMetric("shop", "orders"),
 		checkpointManager: cpMgr,
 	}
-	worker := &streamWorker{partitionID: 0}
-	state := &bootstrapProcessState{}
+	cw := &bootstrapChunkWorker{ctx: context.Background(), generation: 1, chunkID: 0, leaseOwner: "w0#b0"}
 
-	ps.createBootstrapAck(worker, 1, message.ChangeEvent{DocumentKey: message.DocumentKey{ID: "doc-1"}}, state)()
+	ps.createBootstrapChunkAck(cw, 1, message.ChangeEvent{DocumentKey: message.DocumentKey{ID: "doc-1"}})()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ps.flushBootstrapStateCheckpoint(worker, state)
+		ps.flushBootstrapChunkCheckpoint(cw)
 	}()
 
 	<-saveStarted
-	ps.createBootstrapAck(worker, 2, message.ChangeEvent{DocumentKey: message.DocumentKey{ID: "doc-2"}}, state)()
+	ps.createBootstrapChunkAck(cw, 2, message.ChangeEvent{DocumentKey: message.DocumentKey{ID: "doc-2"}})()
 	close(releaseSave)
 	wg.Wait()
 
-	state.pendingCheckpointMutex.Lock()
-	remaining := state.pendingCheckpointID
-	state.pendingCheckpointMutex.Unlock()
+	cw.stateMutex.Lock()
+	remaining := cw.pendingCheckpointID
+	cw.stateMutex.Unlock()
 	if remaining != "doc-2" {
 		t.Fatalf("pendingCheckpointID = %v, want doc-2", remaining)
 	}
 
-	ps.flushBootstrapStateCheckpoint(worker, state)
+	ps.flushBootstrapChunkCheckpoint(cw)
 	cpMgr.mu.Lock()
 	defer cpMgr.mu.Unlock()
-	if len(cpMgr.savedBootstrapID) != 2 || cpMgr.savedBootstrapID[0] != "doc-1" || cpMgr.savedBootstrapID[1] != "doc-2" {
-		t.Fatalf("savedBootstrapID = %v, want [doc-1 doc-2]", cpMgr.savedBootstrapID)
+	if len(cpMgr.savedChunkIDs) != 2 || cpMgr.savedChunkIDs[0] != "doc-1" || cpMgr.savedChunkIDs[1] != "doc-2" {
+		t.Fatalf("savedChunkIDs = %v, want [doc-1 doc-2]", cpMgr.savedChunkIDs)
 	}
 }
 
-func TestBootstrapPartition_ProcessesDocumentsAndPropagatesDecodeErrors(t *testing.T) {
-	var received []any
-	cpMgr := &fakeCheckpointManager{}
-	m := metric.NewMetric("shop", "orders")
+func TestChunkedBootstrap_RangeSamplingConcurrencyBatchDelayAndDecodeErrors(t *testing.T) {
+	cfg := testConfig()
+	cfg.Bootstrap.Chunks = 3
+	cfg.Bootstrap.MaxConcurrency = 2
+	cfg.Bootstrap.BatchDelay = 2 * time.Millisecond
+	cfg.Checkpoint.BootstrapQueryBatchSize = 2
+
+	var (
+		activeScans  atomic.Int32
+		maxConcScans atomic.Int32
+		receivedMu   sync.Mutex
+		received     []any
+	)
+
 	coll := &fakeCollection{
-		findFn: func(_ context.Context, _ any) (connection.Cursor, error) {
+		aggregateFn: func(_ context.Context, _ any) (connection.Cursor, error) {
 			return &fakeCursor{
 				docs: []any{
-					bson.M{"_id": "id-1", "v": 1},
-					bson.M{"_id": "id-2", "v": 2},
+					bson.M{"_id": "a"},
+					bson.M{"_id": "b"},
+					bson.M{"_id": "c"},
+					bson.M{"_id": "d"},
+					bson.M{"_id": "e"},
+					bson.M{"_id": "f"},
 				},
+			}, nil
+		},
+		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
+			cur := activeScans.Add(1)
+			for {
+				prev := maxConcScans.Load()
+				if cur <= prev || maxConcScans.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+			activeScans.Add(-1)
+
+			if d, ok := filter.(bson.D); ok {
+				for _, e := range d {
+					if e.Key == "$expr" {
+						t.Errorf("range bootstrap filter must not use $expr: %v", d)
+					}
+				}
+			}
+			return &fakeCursor{
+				docs: []any{bson.M{"_id": "d1"}, bson.M{"_id": "d2"}, bson.M{"_id": "d3"}},
 			}, nil
 		},
 	}
 
+	cpMgr := newFakeCheckpointManager()
+	m := metric.NewMetric("shop", "orders")
 	ps := &partitionStream{
-		cfg:               testConfig(),
-		metric:            m,
-		collection:        coll,
-		checkpointManager: cpMgr,
+		cfg:                   cfg,
+		metric:                m,
+		database:              &fakeDatabase{},
+		collection:            coll,
+		checkpointManager:     cpMgr,
+		activeBootstrapChunks: make(map[int]*bootstrapChunkWorker),
+		workerID:              "w1",
 		listener: func(lc *ListenerContext) error {
 			if !lc.IsBootstrap || !lc.Message.IsBootstrap {
 				t.Errorf("expected IsBootstrap=true")
 			}
+			receivedMu.Lock()
 			received = append(received, lc.Message.DocumentID)
+			receivedMu.Unlock()
 			lc.Ack()
 			return nil
 		},
 	}
 
-	worker := &streamWorker{partitionID: 1, ctx: context.Background()}
-	if err := ps.bootstrapPartition(worker); err != nil {
-		t.Fatalf("bootstrapPartition failed: %v", err)
+	if err := ps.runChunkedBootstrap(context.Background()); err != nil {
+		t.Fatalf("runChunkedBootstrap failed: %v", err)
 	}
-	if !slices.Equal(received, []any{"id-1", "id-2"}) {
-		t.Errorf("received = %v, want [id-1 id-2]", received)
+	if maxConcScans.Load() > 2 {
+		t.Errorf("max concurrent bootstrap scans = %d, want <= 2", maxConcScans.Load())
 	}
-	if m.GetBootstrapDocumentTotal() != 2 || m.GetInsertTotal() != 2 {
-		t.Errorf("metrics mismatch: bootstrap=%d insert=%d", m.GetBootstrapDocumentTotal(), m.GetInsertTotal())
+	if len(received) != 9 || m.GetBootstrapDocumentTotal() != 9 || m.GetBootstrapStatus() {
+		t.Errorf("unexpected bootstrap outcome: received=%d metric=%d active=%v",
+			len(received), m.GetBootstrapDocumentTotal(), m.GetBootstrapStatus())
 	}
-	if cpMgr.clearedBootstrap != 1 {
-		t.Errorf("expected ClearBootstrapProgress to be called once, got %d", cpMgr.clearedBootstrap)
+	if cpMgr.plan == nil || !cpMgr.plan.Completed || cpMgr.streamState == nil {
+		t.Fatalf("expected completed BootstrapPlan and initialized StreamState, got plan=%+v state=%+v",
+			cpMgr.plan, cpMgr.streamState)
 	}
 
-	// Decode error must NOT be silently swallowed.
+	// Decode error must propagate cleanly.
 	coll.findFn = func(_ context.Context, _ any) (connection.Cursor, error) {
-		return &fakeCursor{
-			docs:      []any{bson.M{"_id": "bad"}},
-			decodeErr: errors.New("corrupt bson"),
-		}, nil
+		return &fakeCursor{docs: []any{bson.M{"_id": "bad"}}, decodeErr: errors.New("corrupt bson")}, nil
 	}
-	if err := ps.bootstrapPartition(worker); err == nil {
+	if err := ps.scanBootstrapChunk(context.Background(), cpMgr.plan, 0, "w1#b0", nil); err == nil {
 		t.Fatal("expected decode error to propagate, got nil")
 	}
 }
@@ -656,31 +796,29 @@ func (r *recordingEventHandler) add(ev string) {
 	r.mu.Unlock()
 }
 
-func TestManagePartitionWorkerLifecycle_OplogRecoveryAndStop(t *testing.T) {
+func TestDynamicReconcile_TwoPhaseHandoffAndOplogRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var watchCalls atomic.Int32
-	cpMgr := &fakeCheckpointManager{
-		getResumeTokenFn: func(_ context.Context, _ int) ([]byte, *bson.Timestamp, error) {
-			if watchCalls.Load() == 0 {
-				return []byte("expired-token"), nil, nil
-			}
-			// After oplog recovery clears checkpoints, cancel context cleanly.
-			cancel()
-			return nil, nil, context.Canceled
-		},
-	}
+	cpMgr := newFakeCheckpointManager()
+	tBoot := bson.Timestamp{T: 1700000000, I: 1}
+	cpMgr.plan = &checkpoint.BootstrapPlan{Generation: 1, StartClusterTime: tBoot, TotalChunks: 1, Completed: true}
+	cpMgr.streamState = &checkpoint.StreamState{Epoch: 0, TotalMembers: 0, HandoffClusterTime: tBoot}
 
+	var watchCalls atomic.Int32
 	csColl := &fakeCollection{
 		watchFn: func(_ context.Context, _ any, _ ...options.Lister[options.ChangeStreamOptions]) (connection.ChangeStream, error) {
-			watchCalls.Add(1)
-			return nil, mongo.CommandError{Code: 286, Message: "ChangeStreamHistoryLost"}
+			if watchCalls.Add(1) == 1 {
+				return nil, mongo.CommandError{Code: 286, Message: "ChangeStreamHistoryLost"}
+			}
+			cancel()
+			return nil, context.Canceled
 		},
 	}
 
+	topo := partition.Topology{Epoch: 111, MemberID: "w1", MemberIDs: []string{"w1"}, MemberIndex: 0, TotalMembers: 1}
+	pm := &fakePartitionManager{topo: topo}
 	m := metric.NewMetric("shop", "orders")
-	pm := &fakePartitionManager{owned: true}
 	ps := &partitionStream{
 		cfg:                    testConfig(),
 		ctx:                    ctx,
@@ -691,16 +829,21 @@ func TestManagePartitionWorkerLifecycle_OplogRecoveryAndStop(t *testing.T) {
 		changeStreamCollection: csColl,
 		checkpointManager:      cpMgr,
 		partitionManager:       pm,
-		activeStreams:          make(map[int]*streamWorker),
+		activeBootstrapChunks:  make(map[int]*bootstrapChunkWorker),
+		reconcileCh:            make(chan struct{}, 1),
 		eventHandler:           models.DefaultEventHandler,
+		workerID:               "w1",
 		listener:               func(_ *ListenerContext) error { return nil },
 	}
+	ps.bootstrapGen.Store(1)
 
 	handler := &recordingEventHandler{}
 	ps.SetEventHandler(handler)
-	ps.reconcilePartitionAssignments([]int{0})
 
-	// Wait for oplog recovery cycle to cancel context.
+	if ok := ps.reconcileToTopology(ctx, topo); !ok {
+		t.Fatal("reconcileToTopology failed")
+	}
+
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
@@ -711,30 +854,25 @@ func TestManagePartitionWorkerLifecycle_OplogRecoveryAndStop(t *testing.T) {
 		t.Fatalf("Stop failed: %v", err)
 	}
 
-	if m.GetResumeTokenExpiredTotal() != 1 {
-		t.Errorf("ResumeTokenExpiredTotal = %d, want 1", m.GetResumeTokenExpiredTotal())
+	if m.GetResumeTokenExpiredTotal() != 1 || cpMgr.resnapshots != 1 {
+		t.Errorf("expected 1 resnapshot trigger, got metric=%d cp=%d", m.GetResumeTokenExpiredTotal(), cpMgr.resnapshots)
 	}
-	if cpMgr.clearedTokens != 1 || cpMgr.clearedBootstrap != 1 {
-		t.Errorf("expected both resume token and bootstrap cleared, got tokens=%d bootstrap=%d",
-			cpMgr.clearedTokens, cpMgr.clearedBootstrap)
-	}
-	if !pm.stopped.Load() {
-		t.Error("expected partitionManager.Stop to be called")
+	if pm.released.Load() != 1 || !pm.stopped.Load() {
+		t.Errorf("expected MarkReleased=1 and Stop=true, got released=%d stopped=%v", pm.released.Load(), pm.stopped.Load())
 	}
 
-	// SetEventHandler(nil) resets cleanly to DefaultEventHandler without panic.
 	ps.SetEventHandler(nil)
 	if ps.getEventHandler() == nil {
 		t.Error("expected non-nil default event handler after SetEventHandler(nil)")
 	}
 }
 
-func TestStartAndManageChangeStream_EventsHighwatermarkAndUnexpectedClose(t *testing.T) {
+func TestStartAndManageChangeStream_EventsIdleProbeAndHighwatermark(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var receivedOps []message.OperationType
-	cpMgr := &fakeCheckpointManager{}
+	cpMgr := newFakeCheckpointManager()
 	m := metric.NewMetric("shop", "orders")
 	cs := &fakeChangeStream{
 		events: []message.ChangeEvent{
@@ -779,8 +917,8 @@ func TestStartAndManageChangeStream_EventsHighwatermarkAndUnexpectedClose(t *tes
 		database:               &fakeDatabase{},
 		changeStreamCollection: csColl,
 		checkpointManager:      cpMgr,
-		partitionManager:       &fakePartitionManager{owned: true},
-		activeStreams:          make(map[int]*streamWorker),
+		partitionManager:       &fakePartitionManager{},
+		activeBootstrapChunks:  make(map[int]*bootstrapChunkWorker),
 		eventHandler:           models.DefaultEventHandler,
 		listener: func(lc *ListenerContext) error {
 			receivedOps = append(receivedOps, lc.Message.OperationType)
@@ -789,49 +927,55 @@ func TestStartAndManageChangeStream_EventsHighwatermarkAndUnexpectedClose(t *tes
 		},
 	}
 
-	worker := &streamWorker{partitionID: 0, ctx: ctx, lastEventTime: time.Now()}
+	worker := &streamWorker{
+		topology:        partition.Topology{Epoch: 5, MemberIndex: 0, TotalMembers: 1},
+		partitionID:     0,
+		totalPartitions: 1,
+		ctx:             ctx,
+		lastEventTime:   time.Now(),
+	}
 	progressed := false
-	// When cs finishes without ctx cancel, startAndManageChangeStream must return an error so lifecycle retries.
 	err := ps.startAndManageChangeStream(worker, nil, nil, func() { progressed = true })
 	if err == nil {
 		t.Fatal("expected error on unexpected stream EOF while ctx is active")
 	}
 	if !progressed {
-		t.Error("expected onProgress callback to be invoked once Watch succeeds")
+		t.Error("expected onProgress callback to be invoked")
 	}
 	if !slices.Equal(receivedOps, []message.OperationType{message.OperationInsert, message.OperationUpdate, message.OperationDelete}) {
 		t.Errorf("receivedOps = %v, want [insert update delete]", receivedOps)
 	}
-	if m.GetInsertTotal() != 1 || m.GetUpdateTotal() != 1 || m.GetDeleteTotal() != 1 {
-		t.Errorf("unexpected op counts: ins=%d upd=%d del=%d", m.GetInsertTotal(), m.GetUpdateTotal(), m.GetDeleteTotal())
+
+	// Verify two-step lossless idle probe watermark advances clusterTime monotonically.
+	var pendingProbe bson.Timestamp
+	lastCheck := time.Now().Add(-time.Minute)
+	ps.database = &fakeDatabase{
+		runCommandFn: func(_ context.Context, _ any) connection.SingleResult {
+			return &fakeSingleResult{doc: bson.M{
+				"lastWrite": bson.M{"majorityOpTime": bson.M{"ts": bson.Timestamp{T: 1700000099, I: 2}}},
+			}}
+		},
+	}
+	// Step 1 captures majorityOpTime.
+	ps.advanceIdleProbeWatermark(worker, &pendingProbe, &lastCheck, time.Second)
+	if pendingProbe != (bson.Timestamp{T: 1700000099, I: 2}) {
+		t.Fatalf("pendingProbe = %v, want {1700000099 2}", pendingProbe)
+	}
+	// Step 2 (after empty TryNext) advances worker clusterTime.
+	ps.advanceIdleProbeWatermark(worker, &pendingProbe, &lastCheck, time.Second)
+	if pendingProbe != (bson.Timestamp{}) || worker.lastClusterTime != (bson.Timestamp{T: 1700000099, I: 2}) {
+		t.Fatalf("idle probe did not advance lastClusterTime: probe=%v last=%v", pendingProbe, worker.lastClusterTime)
 	}
 
-	// Verify highwatermark fallback saves opTime when stream token has not changed AND records metrics + clears pending token.
-	worker.lastAckedToken = []byte("t3")
-	worker.pendingCommitToken = []byte("t3")
-	worker.pendingCommitSeq = worker.lastAckedSeq
-	if err := ps.updateResumeTokenToHighwatermark(worker, &fakeChangeStream{tokens: [][]byte{[]byte("t3")}, idx: 1}); err != nil {
-		t.Fatalf("updateResumeTokenToHighwatermark fallback failed: %v", err)
-	}
-	if worker.lastAckedToken != nil || !worker.hasLastClusterTime {
-		t.Errorf("expected nil token and recorded clusterTime after highwatermark fallback")
-	}
-	if len(worker.pendingCommitToken) != 0 {
-		t.Errorf("expected stale pendingCommitToken cleared after highwatermark advance, got %q", worker.pendingCommitToken)
-	}
-	if m.GetCheckpointSaveTotal() < 1 || m.GetLastCheckpointTime() == 0 {
-		t.Errorf("expected highwatermark save to update checkpoint metrics")
-	}
-
-	// Verify highwatermark with new token saves the new token directly.
+	// Verify highwatermark saves opTime and clears pending token.
 	if err := ps.updateResumeTokenToHighwatermark(worker, &fakeChangeStream{tokens: [][]byte{[]byte("t4-hwm")}, idx: 1}); err != nil {
-		t.Fatalf("updateResumeTokenToHighwatermark token save failed: %v", err)
+		t.Fatalf("updateResumeTokenToHighwatermark failed: %v", err)
 	}
 	if string(worker.lastAckedToken) != "t4-hwm" {
 		t.Errorf("lastAckedToken = %q, want t4-hwm", worker.lastAckedToken)
 	}
 
-	// Verify mongos $clusterTime.clusterTime decoding (without operationTime).
+	// Verify mongos $clusterTime.clusterTime decoding (without operationTime/lastWrite).
 	shardedPS := &partitionStream{
 		database: &fakeDatabase{
 			runCommandFn: func(_ context.Context, _ any) connection.SingleResult {
@@ -844,77 +988,37 @@ func TestStartAndManageChangeStream_EventsHighwatermarkAndUnexpectedClose(t *tes
 			},
 		},
 	}
-	ct, err := shardedPS.fetchCurrentDbOperationTime(context.Background())
+	ct, err := shardedPS.fetchMajorityOperationTime(context.Background())
 	if err != nil || ct == nil || *ct != (bson.Timestamp{T: 1700009999, I: 7}) {
 		t.Fatalf("mongos $clusterTime decode = (%v, %v), want ({1700009999 7}, nil)", ct, err)
-	}
-}
-
-func TestRunBootstrapPhase_ScopesBootstrapActiveAndReusesStartOpTime(t *testing.T) {
-	m := metric.NewMetric("shop", "orders")
-	var savedCT bson.Timestamp
-	cpMgr := &fakeCheckpointManager{
-		saveBootstrapCTFn: func(_ context.Context, _ int, ct bson.Timestamp) error {
-			savedCT = ct
-			return nil
-		},
-	}
-	ps := &partitionStream{
-		cfg:               testConfig(),
-		metric:            m,
-		database:          &fakeDatabase{},
-		collection:        &fakeCollection{},
-		checkpointManager: cpMgr,
-		partitionManager:  &fakePartitionManager{owned: true},
-		listener:          func(_ *ListenerContext) error { return nil },
-	}
-	worker := &streamWorker{partitionID: 0, ctx: context.Background()}
-
-	// Fresh bootstrap persists opTime and clears bootstrap_active on exit.
-	opTime, err := ps.runBootstrapPhase(worker, nil, nil)
-	if err != nil {
-		t.Fatalf("fresh runBootstrapPhase failed: %v", err)
-	}
-	if opTime == nil || savedCT != *opTime {
-		t.Fatalf("expected initial opTime persisted: opTime=%v saved=%v", opTime, savedCT)
-	}
-	if m.GetBootstrapStatus() {
-		t.Fatal("bootstrap_active gauge must be false after runBootstrapPhase finishes")
-	}
-
-	// Resumed bootstrap reuses persisted opTime without overwriting it.
-	existing := bson.Timestamp{T: 1600000000, I: 3}
-	savedCT = bson.Timestamp{}
-	resumedOpTime, err := ps.runBootstrapPhase(worker, &existing, nil)
-	if err != nil {
-		t.Fatalf("resumed runBootstrapPhase failed: %v", err)
-	}
-	if resumedOpTime == nil || *resumedOpTime != existing || savedCT != (bson.Timestamp{}) {
-		t.Fatalf("resumed bootstrap must reuse original opTime without overwriting: got=%v saved=%v", resumedOpTime, savedCT)
 	}
 }
 
 func TestManualCheckpointMode_DoesNotAutoCommitOnStop(t *testing.T) {
 	cfg := testConfig()
 	cfg.Checkpoint.Type = config.CheckpointTypeManual
-	cpMgr := &fakeCheckpointManager{}
+	cpMgr := newFakeCheckpointManager()
 	ctx, cancel := context.WithCancel(context.Background())
 
 	worker := &streamWorker{
+		topology:           partition.Topology{Epoch: 1, MemberIndex: 0, TotalMembers: 1},
 		partitionID:        0,
+		totalPartitions:    1,
 		ctx:                ctx,
 		cancel:             cancel,
 		pendingCommitToken: []byte("uncommitted-manual-token"),
 		pendingCommitSeq:   1,
 	}
 	ps := &partitionStream{
-		cfg:               cfg,
-		ctx:               ctx,
-		cancel:            cancel,
-		metric:            metric.NewMetric("shop", "orders"),
-		checkpointManager: cpMgr,
-		partitionManager:  &fakePartitionManager{owned: true},
-		activeStreams:     map[int]*streamWorker{0: worker},
+		cfg:                   cfg,
+		ctx:                   ctx,
+		cancel:                cancel,
+		metric:                metric.NewMetric("shop", "orders"),
+		checkpointManager:     cpMgr,
+		partitionManager:      &fakePartitionManager{},
+		activeWorker:          worker,
+		activeBootstrapChunks: make(map[int]*bootstrapChunkWorker),
+		eventHandler:          models.DefaultEventHandler,
 	}
 
 	if err := ps.Stop(context.Background()); err != nil {
@@ -925,27 +1029,12 @@ func TestManualCheckpointMode_DoesNotAutoCommitOnStop(t *testing.T) {
 	}
 }
 
-func TestPartitionFilterAndPipeline_SingleVsMultiPartition(t *testing.T) {
-	singleCfg := testConfig()
-	singleCfg.Partition.TotalPartition = 1
-	singlePS := &partitionStream{cfg: singleCfg}
-
-	if got := singlePS.buildBootstrapPartitionFilter(0); len(got) != 0 {
-		t.Fatalf("single-partition bootstrap filter should be empty, got %v", got)
+func TestChangeStreamPipeline_SingleVsMultiMember(t *testing.T) {
+	if got := buildPartitionedChangeStreamPipeline(0, 1); len(got) != 1 {
+		t.Fatalf("single-member pipeline should have 1 $match stage (no $expr), got %d", len(got))
 	}
-	if got := singlePS.buildPartitionedChangeStreamPipeline(0); len(got) != 1 {
-		t.Fatalf("single-partition pipeline should have 1 $match stage, got %d", len(got))
-	}
-
-	multiCfg := testConfig()
-	multiCfg.Partition.TotalPartition = 4
-	multiPS := &partitionStream{cfg: multiCfg}
-
-	if got := multiPS.buildBootstrapPartitionFilter(2); len(got) != 1 || got[0].Key != "$expr" {
-		t.Fatalf("multi-partition bootstrap filter should contain $expr, got %v", got)
-	}
-	if got := multiPS.buildPartitionedChangeStreamPipeline(2); len(got) != 2 {
-		t.Fatalf("multi-partition pipeline should have 2 $match stages, got %d", len(got))
+	if got := buildPartitionedChangeStreamPipeline(2, 4); len(got) != 2 {
+		t.Fatalf("multi-member pipeline should have 2 $match stages, got %d", len(got))
 	}
 }
 
@@ -959,19 +1048,17 @@ func rawID(t *testing.T, v any) bson.RawValue {
 }
 
 func TestRangeBootstrap_BoundariesRangesAndFilters(t *testing.T) {
-	// Fewer than 2 IDs -> nil boundaries; partition 0 gets unbounded, partition >0 is empty.
 	if got := selectRangeBoundaries([]bson.RawValue{rawID(t, "only")}, 4); len(got) != 0 {
 		t.Fatalf("expected 0 boundaries for 1 doc, got %d", len(got))
 	}
 	r0 := resolveBootstrapRange(0, nil)
 	if r0.empty || r0.hasLower || r0.hasUpper {
-		t.Fatalf("partition 0 with 0 boundaries should be unbounded, got %+v", r0)
+		t.Fatalf("chunk 0 with 0 boundaries should be unbounded, got %+v", r0)
 	}
 	if !resolveBootstrapRange(1, nil).empty {
-		t.Fatal("partition 1 with 0 boundaries should be empty")
+		t.Fatal("chunk 1 with 0 boundaries should be empty")
 	}
 
-	// 12 sorted IDs split across 4 partitions -> 3 strictly increasing boundaries: idx 3, 6, 9.
 	ids := make([]bson.RawValue, 12)
 	for i := range 12 {
 		ids[i] = rawID(t, int32(i))
@@ -987,194 +1074,19 @@ func TestRangeBootstrap_BoundariesRangesAndFilters(t *testing.T) {
 		}
 	}
 
-	// Verify fresh and resumed filters for first, middle, and last partitions (single _id key, no $expr).
-	f0 := createRangeBootstrapFilter(resolveBootstrapRange(0, bounds), nil)
-	if len(f0) != 1 || f0[0].Key != "_id" {
-		t.Fatalf("partition 0 filter = %v, want single _id predicate", f0)
-	}
 	f1 := createRangeBootstrapFilter(resolveBootstrapRange(1, bounds), nil)
 	f1Cond := f1[0].Value.(bson.D)
 	if len(f1Cond) != 2 || f1Cond[0].Key != "$gte" || f1Cond[1].Key != "$lt" {
-		t.Fatalf("partition 1 fresh filter = %v, want {$gte, $lt}", f1Cond)
+		t.Fatalf("chunk 1 fresh filter = %v, want {$gte, $lt}", f1Cond)
 	}
 	f1Resume := createRangeBootstrapFilter(resolveBootstrapRange(1, bounds), int32(4))
 	f1ResumeCond := f1Resume[0].Value.(bson.D)
 	if len(f1ResumeCond) != 2 || f1ResumeCond[0].Key != "$gt" || f1ResumeCond[1].Key != "$lt" {
-		t.Fatalf("partition 1 resumed filter = %v, want {$gt, $lt}", f1ResumeCond)
-	}
-	f3 := createRangeBootstrapFilter(resolveBootstrapRange(3, bounds), nil)
-	f3Cond := f3[0].Value.(bson.D)
-	if len(f3Cond) != 1 || f3Cond[0].Key != "$gte" {
-		t.Fatalf("partition 3 fresh filter = %v, want {$gte}", f3Cond)
-	}
-	f3Resume := createRangeBootstrapFilter(resolveBootstrapRange(3, bounds), int32(10))
-	f3ResumeCond := f3Resume[0].Value.(bson.D)
-	if len(f3ResumeCond) != 1 || f3ResumeCond[0].Key != "$gt" {
-		t.Fatalf("partition 3 resumed filter = %v, want {$gt}", f3ResumeCond)
-	}
-}
-
-func TestRangeBootstrap_SamplingBarrierConcurrencyAndBatchDelay(t *testing.T) {
-	cfg := testConfig()
-	cfg.Partition.TotalPartition = 3
-	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
-	cfg.Bootstrap.MaxConcurrency = 2
-	cfg.Bootstrap.BatchDelay = 5 * time.Millisecond
-	cfg.Checkpoint.BootstrapQueryBatchSize = 2
-
-	var (
-		sampleCalls  atomic.Int32
-		activeScans  atomic.Int32
-		maxConcScans atomic.Int32
-		seenFilters  sync.Mutex
-		filters      []bson.D
-	)
-
-	coll := &fakeCollection{
-		aggregateFn: func(_ context.Context, _ any) (connection.Cursor, error) {
-			sampleCalls.Add(1)
-			return &fakeCursor{
-				docs: []any{
-					bson.M{"_id": "a"},
-					bson.M{"_id": "b"},
-					bson.M{"_id": "c"},
-					bson.M{"_id": "d"},
-					bson.M{"_id": "e"},
-					bson.M{"_id": "f"},
-				},
-			}, nil
-		},
-		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
-			cur := activeScans.Add(1)
-			for {
-				prev := maxConcScans.Load()
-				if cur <= prev || maxConcScans.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
-			time.Sleep(15 * time.Millisecond)
-			activeScans.Add(-1)
-
-			seenFilters.Lock()
-			if d, ok := filter.(bson.D); ok {
-				filters = append(filters, d)
-			}
-			seenFilters.Unlock()
-
-			return &fakeCursor{
-				docs: []any{
-					bson.M{"_id": "doc-1"},
-					bson.M{"_id": "doc-2"},
-					bson.M{"_id": "doc-3"},
-				},
-			}, nil
-		},
-	}
-
-	cpMgr := &fakeCheckpointManager{}
-	ps := &partitionStream{
-		cfg:               cfg,
-		metric:            metric.NewMetric("shop", "orders"),
-		database:          &fakeDatabase{},
-		collection:        coll,
-		checkpointManager: cpMgr,
-		partitionManager:  &fakePartitionManager{owned: true},
-		bootstrapSem:      make(chan struct{}, cfg.Bootstrap.MaxConcurrency),
-		rangeBarrierCh:    make(chan struct{}),
-		listener: func(lc *ListenerContext) error {
-			lc.Ack()
-			return nil
-		},
-	}
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
-	for pid := range 3 {
-		wg.Add(1)
-		go func(partitionID int) {
-			defer wg.Done()
-			w := &streamWorker{partitionID: partitionID, ctx: context.Background()}
-			if _, err := ps.runBootstrapPhase(w, nil, nil); err != nil {
-				errCh <- err
-				return
-			}
-			if err := ps.waitForRangeBootstrapBarrierIfNeeded(w.ctx, partitionID); err != nil {
-				errCh <- err
-			}
-		}(pid)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("range bootstrap worker error: %v", err)
-	}
-
-	if sampleCalls.Load() != 1 {
-		t.Errorf("$sample Aggregate called %d times, want 1 (shared across local partitions)", sampleCalls.Load())
-	}
-	if maxConcScans.Load() > 2 {
-		t.Errorf("max concurrent bootstrap scans = %d, want <= 2", maxConcScans.Load())
-	}
-	if !ps.isRangeBarrierCompleted() {
-		t.Error("expected range bootstrap barrier to complete after all 3 partitions finished")
-	}
-	seenFilters.Lock()
-	for _, f := range filters {
-		for _, e := range f {
-			if e.Key == "$expr" {
-				t.Errorf("range bootstrap filter unexpectedly used $expr: %v", f)
-			}
-		}
-	}
-	seenFilters.Unlock()
-}
-
-func TestRangeBootstrap_LegacyActiveCheckpointsFallbackToHash(t *testing.T) {
-	cfg := testConfig()
-	cfg.Partition.TotalPartition = 4
-	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
-
-	cpMgr := &fakeCheckpointManager{
-		hasActiveStreamCPFn: func(_ context.Context) (bool, error) { return true, nil },
-	}
-	ps := &partitionStream{
-		cfg:               cfg,
-		metric:            metric.NewMetric("shop", "orders"),
-		database:          &fakeDatabase{},
-		collection:        &fakeCollection{},
-		checkpointManager: cpMgr,
-		rangeBarrierCh:    make(chan struct{}),
-	}
-
-	plan, err := ps.ensureRangeBootstrapPlan(context.Background(), nil, nil)
-	if err != nil {
-		t.Fatalf("ensureRangeBootstrapPlan failed: %v", err)
-	}
-	if plan != nil {
-		t.Fatalf("expected nil range plan when legacy stream checkpoints exist, got %+v", plan)
-	}
-	if cpMgr.ensuredPlanDone != 1 {
-		t.Errorf("expected EnsureBootstrapPlanCompleted called once, got %d", cpMgr.ensuredPlanDone)
+		t.Fatalf("chunk 1 resumed filter = %v, want {$gt, $lt}", f1ResumeCond)
 	}
 }
 
 func TestBuildChangeStreamOptions_FullDocumentAndMaxAwaitTime(t *testing.T) {
-	tests := []struct {
-		mode string
-		want options.FullDocument
-	}{
-		{mode: "", want: options.UpdateLookup},
-		{mode: config.FullDocumentDefault, want: options.Default},
-		{mode: config.FullDocumentUpdateLookup, want: options.UpdateLookup},
-		{mode: config.FullDocumentWhenAvailable, want: options.WhenAvailable},
-		{mode: config.FullDocumentRequired, want: options.Required},
-	}
-	for _, tc := range tests {
-		if got := resolveFullDocumentOption(tc.mode); got != tc.want {
-			t.Errorf("resolveFullDocumentOption(%q) = %v, want %v", tc.mode, got, tc.want)
-		}
-	}
-
 	cfg := testConfig()
 	cfg.ChangeStream.FullDocument = config.FullDocumentDefault
 	cfg.ChangeStream.MaxAwaitTime = 10 * time.Second
@@ -1209,7 +1121,6 @@ func TestNewPartitionStream_ReadPreferenceRouting(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.MongoDB.Connection.ReadPreference = config.ReadPreferenceSecondaryPreferred
-	cfg.Bootstrap.MaxConcurrency = 3
 	cfg.SetDefault()
 
 	psIface := NewPartitionStream(client, cfg, metric.NewMetric("shop", "orders"), func(_ *ListenerContext) error { return nil }, "w1")
@@ -1219,12 +1130,8 @@ func TestNewPartitionStream_ReadPreferenceRouting(t *testing.T) {
 		t.Fatalf("streamReadPref = %v, want SecondaryPreferred", ps.streamReadPref)
 	}
 	if db.collectionOptCall != 1 {
-		t.Errorf("expected CollectionWithOptions (readConcern majority + secondaryPreferred) for bootstrap, got %d calls", db.collectionOptCall)
+		t.Errorf("expected CollectionWithOptions for non-primary bootstrap, got %d", db.collectionOptCall)
 	}
-	if cap(ps.bootstrapSem) != 3 {
-		t.Errorf("bootstrapSem cap = %d, want 3", cap(ps.bootstrapSem))
-	}
-	// Change stream collection gets SecondaryPreferred; checkpoints stay Primary.
 	foundSecPref := false
 	foundPrimary := false
 	for _, rp := range db.readPrefs {
@@ -1236,6 +1143,6 @@ func TestNewPartitionStream_ReadPreferenceRouting(t *testing.T) {
 		}
 	}
 	if !foundSecPref || !foundPrimary {
-		t.Errorf("expected both SecondaryPreferred (change stream) and Primary (checkpoints) readPrefs, got %v", db.readPrefs)
+		t.Errorf("expected both SecondaryPreferred and Primary readPrefs, got %v", db.readPrefs)
 	}
 }

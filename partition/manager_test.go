@@ -3,8 +3,11 @@ package partition
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,638 +64,355 @@ func (c *fakeCursor) Err() error                    { return c.err }
 
 type fakeUpdateResult struct{ matched int64 }
 
-func (f *fakeUpdateResult) MatchedCount() int64  { return f.matched }
-func (f *fakeUpdateResult) ModifiedCount() int64 { return f.matched }
-func (f *fakeUpdateResult) UpsertedCount() int64 { return 0 }
-func (f *fakeUpdateResult) UpsertedID() any      { return nil }
-
-type fakeInsertResult struct{ id any }
-
-func (f *fakeInsertResult) InsertedID() any { return f.id }
+func (r *fakeUpdateResult) MatchedCount() int64  { return r.matched }
+func (r *fakeUpdateResult) ModifiedCount() int64 { return r.matched }
+func (r *fakeUpdateResult) UpsertedCount() int64 { return 0 }
+func (r *fakeUpdateResult) UpsertedID() any      { return nil }
 
 type fakeDeleteResult struct{ deleted int64 }
 
-func (f *fakeDeleteResult) DeletedCount() int64 { return f.deleted }
+func (r *fakeDeleteResult) DeletedCount() int64 { return r.deleted }
 
-type fakeIndexView struct {
-	err error
+type fakeIndexView struct{}
+
+func (fakeIndexView) CreateMany(_ context.Context, _ []mongo.IndexModel, _ ...options.Lister[options.CreateIndexesOptions]) ([]string, error) {
+	return nil, nil
 }
 
-func (f *fakeIndexView) CreateMany(_ context.Context, _ []mongo.IndexModel, _ ...options.Lister[options.CreateIndexesOptions]) ([]string, error) {
-	return nil, f.err
-}
-
-type fakeCollection struct {
+type fakeWorkersCol struct {
 	connection.Collection
-	findOneFn          func(ctx context.Context, filter any) connection.SingleResult
-	findFn             func(ctx context.Context, filter any) (connection.Cursor, error)
-	insertOneFn        func(ctx context.Context, doc any) (connection.InsertResult, error)
-	updateOneFn        func(ctx context.Context, filter, update any) (connection.UpdateResult, error)
-	updateManyFn       func(ctx context.Context, filter, update any) (connection.UpdateResult, error)
-	findOneAndUpdateFn func(ctx context.Context, filter, update any) connection.SingleResult
-	deleteOneFn        func(ctx context.Context, filter any) (connection.DeleteResult, error)
-	deleteManyFn       func(ctx context.Context, filter any) (connection.DeleteResult, error)
-	countDocsFn        func(ctx context.Context, filter any) (int64, error)
-	indexView          connection.IndexView
+	mu          sync.Mutex
+	members     map[string]MemberInfo
+	updateErr   error
+	deleteCalls int
 }
 
-func (f *fakeCollection) FindOne(ctx context.Context, filter any, _ ...options.Lister[options.FindOneOptions]) connection.SingleResult {
-	if f.findOneFn != nil {
-		return f.findOneFn(ctx, filter)
-	}
-	return &fakeSingleResult{err: mongo.ErrNoDocuments}
+func newFakeWorkersCol() *fakeWorkersCol {
+	return &fakeWorkersCol{members: make(map[string]MemberInfo)}
 }
 
-func (f *fakeCollection) Find(ctx context.Context, filter any, _ ...options.Lister[options.FindOptions]) (connection.Cursor, error) {
-	if f.findFn != nil {
-		return f.findFn(ctx, filter)
-	}
-	return &fakeCursor{}, nil
-}
+func (c *fakeWorkersCol) Indexes() connection.IndexView { return fakeIndexView{} }
 
-func (f *fakeCollection) InsertOne(ctx context.Context, doc any, _ ...options.Lister[options.InsertOneOptions]) (connection.InsertResult, error) {
-	if f.insertOneFn != nil {
-		return f.insertOneFn(ctx, doc)
+func (c *fakeWorkersCol) UpdateOne(
+	_ context.Context,
+	filter any,
+	update any,
+	opts ...options.Lister[options.UpdateOneOptions],
+) (connection.UpdateResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.updateErr != nil {
+		return nil, c.updateErr
 	}
-	return &fakeInsertResult{id: "ok"}, nil
-}
+	id := filter.(bson.M)[fieldID].(string)
+	var uo options.UpdateOneOptions
+	for _, opt := range opts {
+		for _, fn := range opt.List() {
+			_ = fn(&uo)
+		}
+	}
+	upsert := uo.Upsert != nil && *uo.Upsert
 
-func (f *fakeCollection) UpdateOne(ctx context.Context, filter, update any, _ ...options.Lister[options.UpdateOneOptions]) (connection.UpdateResult, error) {
-	if f.updateOneFn != nil {
-		return f.updateOneFn(ctx, filter, update)
+	info, exists := c.members[id]
+	if !exists && !upsert {
+		return &fakeUpdateResult{matched: 0}, nil
 	}
+	info.ID = id
+
+	upd := update.(bson.M)
+	if setFields, ok := upd[opSet].(bson.M); ok {
+		if t, ok := setFields[fieldJoinedAt].(time.Time); ok {
+			info.JoinedAt = t
+		}
+		if t, ok := setFields[fieldLastHeartbeat].(time.Time); ok {
+			info.LastHeartbeat = t
+		}
+		if ep, ok := setFields[fieldReleasedEpoch].(uint64); ok {
+			info.ReleasedEpoch = ep
+		}
+		if ct, ok := setFields[fieldLastClusterTime].(bson.Timestamp); ok {
+			info.LastClusterTime = ct
+		}
+	}
+	if curDate, ok := upd[opCurrentDate].(bson.M); ok {
+		now := time.Now()
+		if _, ok := curDate[fieldLastHeartbeat]; ok {
+			info.LastHeartbeat = now
+		}
+		if _, ok := curDate[fieldReleasedAt]; ok {
+			info.ReleasedAt = now
+		}
+	}
+	c.members[id] = info
 	return &fakeUpdateResult{matched: 1}, nil
 }
 
-func (f *fakeCollection) UpdateMany(ctx context.Context, filter, update any, _ ...options.Lister[options.UpdateManyOptions]) (connection.UpdateResult, error) {
-	if f.updateManyFn != nil {
-		return f.updateManyFn(ctx, filter, update)
+func (c *fakeWorkersCol) Find(_ context.Context, filter any, _ ...options.Lister[options.FindOptions]) (connection.Cursor, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var cutoff time.Time
+	if f, ok := filter.(bson.M); ok {
+		if hb, ok := f[fieldLastHeartbeat].(bson.M); ok {
+			if gte, ok := hb[opGTE].(time.Time); ok {
+				cutoff = gte
+			}
+		}
 	}
-	return &fakeUpdateResult{matched: 1}, nil
+	ids := make([]string, 0, len(c.members))
+	for id, m := range c.members {
+		if !cutoff.IsZero() && m.LastHeartbeat.Before(cutoff) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	docs := make([]any, 0, len(ids))
+	for _, id := range ids {
+		docs = append(docs, c.members[id])
+	}
+	return &fakeCursor{docs: docs}, nil
 }
 
-func (f *fakeCollection) FindOneAndUpdate(ctx context.Context, filter, update any, _ ...options.Lister[options.FindOneAndUpdateOptions]) connection.SingleResult {
-	if f.findOneAndUpdateFn != nil {
-		return f.findOneAndUpdateFn(ctx, filter, update)
+func (c *fakeWorkersCol) DeleteOne(_ context.Context, filter any, _ ...options.Lister[options.DeleteOneOptions]) (connection.DeleteResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleteCalls++
+	id := filter.(bson.M)[fieldID].(string)
+	if _, ok := c.members[id]; ok {
+		delete(c.members, id)
+		return &fakeDeleteResult{deleted: 1}, nil
 	}
-	return &fakeSingleResult{err: mongo.ErrNoDocuments}
+	return &fakeDeleteResult{deleted: 0}, nil
 }
 
-func (f *fakeCollection) DeleteOne(ctx context.Context, filter any, _ ...options.Lister[options.DeleteOneOptions]) (connection.DeleteResult, error) {
-	if f.deleteOneFn != nil {
-		return f.deleteOneFn(ctx, filter)
+func (c *fakeWorkersCol) DeleteMany(_ context.Context, filter any, _ ...options.Lister[options.DeleteManyOptions]) (connection.DeleteResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var deleted int64
+	if f, ok := filter.(bson.M); ok {
+		if hb, ok := f[fieldLastHeartbeat].(bson.M); ok {
+			if lt, ok := hb[opLT].(time.Time); ok {
+				for id, m := range c.members {
+					if m.LastHeartbeat.Before(lt) {
+						delete(c.members, id)
+						deleted++
+					}
+				}
+			}
+		}
 	}
-	return &fakeDeleteResult{deleted: 1}, nil
+	return &fakeDeleteResult{deleted: deleted}, nil
 }
 
-func (f *fakeCollection) DeleteMany(ctx context.Context, filter any, _ ...options.Lister[options.DeleteManyOptions]) (connection.DeleteResult, error) {
-	if f.deleteManyFn != nil {
-		return f.deleteManyFn(ctx, filter)
-	}
-	return &fakeDeleteResult{deleted: 1}, nil
-}
-
-func (f *fakeCollection) CountDocuments(ctx context.Context, filter any, _ ...options.Lister[options.CountOptions]) (int64, error) {
-	if f.countDocsFn != nil {
-		return f.countDocsFn(ctx, filter)
-	}
-	return 1, nil
-}
-
-func (f *fakeCollection) Indexes() connection.IndexView {
-	if f.indexView != nil {
-		return f.indexView
-	}
-	return &fakeIndexView{}
-}
-
-type fakeDatabase struct {
+type fakeDB struct {
 	connection.Database
-	colls        map[string]*fakeCollection
-	runCommandFn func(ctx context.Context, cmd any) connection.SingleResult
+	col *fakeWorkersCol
 }
 
-func (d *fakeDatabase) Collection(name string) connection.Collection {
-	if c, ok := d.colls[name]; ok {
-		return c
-	}
-	return &fakeCollection{}
+func (d *fakeDB) Collection(_ string) connection.Collection { return d.col }
+func (d *fakeDB) CollectionWithReadPref(_ string, _ *readpref.ReadPref) connection.Collection {
+	return d.col
 }
 
-func (d *fakeDatabase) CollectionWithReadPref(name string, _ *readpref.ReadPref) connection.Collection {
-	return d.Collection(name)
-}
-
-func (d *fakeDatabase) RunCommand(ctx context.Context, cmd any, _ ...options.Lister[options.RunCmdOptions]) connection.SingleResult {
-	if d.runCommandFn != nil {
-		return d.runCommandFn(ctx, cmd)
-	}
-	return &fakeSingleResult{doc: bson.M{"localTime": time.Now().UTC()}}
+func (d *fakeDB) RunCommand(_ context.Context, _ any, _ ...options.Lister[options.RunCmdOptions]) connection.SingleResult {
+	return &fakeSingleResult{doc: bson.M{"localTime": time.Now()}}
 }
 
 type fakeClient struct {
 	connection.Client
-	db *fakeDatabase
+	db *fakeDB
 }
 
 func (c *fakeClient) Database(_ string) connection.Database { return c.db }
 
-func defaultPartitionCfg(total int) config.PartitionConfig {
+func testPartitionConfig() config.PartitionConfig {
 	return config.PartitionConfig{
+		ConsumerGroup:          "cg1",
 		WorkersCollection:      "workers",
-		PartitionsCollection:   "partition_assignments",
-		ConsumerGroup:          "cg",
-		HeartbeatInterval:      10 * time.Second,
-		WorkerTimeout:          60 * time.Second,
-		RebalanceCheckInterval: 10 * time.Second,
-		TotalPartition:         total,
+		HeartbeatInterval:      100 * time.Millisecond,
+		WorkerTimeout:          500 * time.Millisecond,
+		RebalanceCheckInterval: 50 * time.Millisecond,
 	}
 }
 
-func TestCalculateExpectedPartitionsForWorker(t *testing.T) {
-	m := &manager{config: defaultPartitionCfg(10)}
+func TestComputeTopologyEpochAndDepartedMember(t *testing.T) {
+	if got := ComputeTopologyEpoch(nil); got != 0 {
+		t.Fatalf("empty epoch = %d, want 0", got)
+	}
+	e1 := ComputeTopologyEpoch([]string{"a", "b"})
+	e2 := ComputeTopologyEpoch([]string{"a", "b"})
+	e3 := ComputeTopologyEpoch([]string{"a", "b", "c"})
+	if e1 == 0 || e1 != e2 || e1 == e3 {
+		t.Fatalf("unexpected epochs: e1=%d e2=%d e3=%d", e1, e2, e3)
+	}
+	for i := range 200 {
+		ep := ComputeTopologyEpoch([]string{fmt.Sprintf("pod-%d", i), "peer-b"})
+		if ep == 0 || ep > math.MaxInt64 {
+			t.Fatalf("epoch %d out of BSON int64 range", ep)
+		}
+		if _, err := bson.Marshal(bson.M{"epoch": ep}); err != nil {
+			t.Fatalf("bson.Marshal(epoch=%d) failed: %v", ep, err)
+		}
+	}
 
-	// 10 partitions across 3 workers -> [0,1,2,3], [4,5,6], [7,8,9]
-	got0 := m.calculateExpectedPartitionsForWorker(0, 3)
-	got1 := m.calculateExpectedPartitionsForWorker(1, 3)
-	got2 := m.calculateExpectedPartitionsForWorker(2, 3)
-
-	if !slices.Equal(got0, []int{0, 1, 2, 3}) {
-		t.Errorf("worker 0 = %v, want [0 1 2 3]", got0)
+	if HasDepartedMember([]string{"a", "b"}, []string{"a", "b", "c"}) {
+		t.Error("scale-up should not report a departed member")
 	}
-	if !slices.Equal(got1, []int{4, 5, 6}) {
-		t.Errorf("worker 1 = %v, want [4 5 6]", got1)
-	}
-	if !slices.Equal(got2, []int{7, 8, 9}) {
-		t.Errorf("worker 2 = %v, want [7 8 9]", got2)
-	}
-
-	// More workers than partitions: extra workers get empty slice, never out of bounds.
-	mSmall := &manager{config: defaultPartitionCfg(2)}
-	if got := mSmall.calculateExpectedPartitionsForWorker(0, 4); !slices.Equal(got, []int{0}) {
-		t.Errorf("worker 0/4 = %v, want [0]", got)
-	}
-	if got := mSmall.calculateExpectedPartitionsForWorker(2, 4); len(got) != 0 {
-		t.Errorf("worker 2/4 = %v, want empty", got)
-	}
-	if got := mSmall.calculateExpectedPartitionsForWorker(-1, 2); got != nil {
-		t.Errorf("negative worker index = %v, want nil", got)
-	}
-	if got := mSmall.calculateExpectedPartitionsForWorker(0, 0); !slices.Equal(got, []int{0, 1}) {
-		t.Errorf("zero activeWorkers fallback = %v, want [0 1]", got)
+	if !HasDepartedMember([]string{"a", "b", "c"}, []string{"a", "c"}) {
+		t.Error("scale-down should report departed member b")
 	}
 }
 
-func TestValidateAndStoreTotalPartition(t *testing.T) {
-	t.Run("initial insert succeeds", func(t *testing.T) {
-		inserted := false
-		meta := &fakeCollection{
-			findOneFn: func(_ context.Context, _ any) connection.SingleResult {
-				return &fakeSingleResult{err: mongo.ErrNoDocuments}
-			},
-			insertOneFn: func(_ context.Context, _ any) (connection.InsertResult, error) {
-				inserted = true
-				return &fakeInsertResult{id: "totalPartition"}, nil
-			},
-		}
-		m := &manager{metadataCol: meta, config: defaultPartitionCfg(8)}
-		if err := m.validateAndStoreTotalPartition(context.Background()); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !inserted {
-			t.Error("expected InsertOne to be called")
-		}
-	})
+func TestManager_TwoPhaseReleaseBarrierAndPreemption(t *testing.T) {
+	col := newFakeWorkersCol()
+	client := &fakeClient{db: &fakeDB{col: col}}
+	cfg := testPartitionConfig()
 
-	t.Run("mismatch rejected", func(t *testing.T) {
-		meta := &fakeCollection{
-			findOneFn: func(_ context.Context, _ any) connection.SingleResult {
-				return &fakeSingleResult{doc: bson.M{"_id": "totalPartition", "totalPartition": 15}}
-			},
-		}
-		m := &manager{metadataCol: meta, config: defaultPartitionCfg(8)}
-		if err := m.validateAndStoreTotalPartition(context.Background()); err == nil {
-			t.Fatal("expected mismatch error, got nil")
-		}
-	})
+	m1 := NewManager("worker-a", client, "shop", cfg)
+	m2 := NewManager("worker-b", client, "shop", cfg)
 
-	t.Run("concurrent duplicate key recheck succeeds when matching", func(t *testing.T) {
-		calls := 0
-		meta := &fakeCollection{
-			findOneFn: func(_ context.Context, _ any) connection.SingleResult {
-				calls++
-				if calls == 1 {
-					return &fakeSingleResult{err: mongo.ErrNoDocuments}
-				}
-				return &fakeSingleResult{doc: bson.M{"_id": "totalPartition", "totalPartition": 8}}
-			},
-			insertOneFn: func(_ context.Context, _ any) (connection.InsertResult, error) {
-				return nil, mongo.WriteException{
-					WriteErrors: []mongo.WriteError{{Code: 11000, Message: "E11000 duplicate key"}},
-				}
-			},
-		}
-		m := &manager{metadataCol: meta, config: defaultPartitionCfg(8)}
-		if err := m.validateAndStoreTotalPartition(context.Background()); err != nil {
-			t.Fatalf("concurrent duplicate key recheck failed: %v", err)
-		}
-	})
-}
-
-func TestTryAcquireOrTakeoverPartition_DuplicateKeyAndOwnership(t *testing.T) {
-	db := &fakeDatabase{}
-	client := &fakeClient{db: db}
-
-	// E11000 duplicate key -> treated as contended (owned by another active worker).
-	partColl := &fakeCollection{
-		findOneAndUpdateFn: func(_ context.Context, _, _ any) connection.SingleResult {
-			return &fakeSingleResult{err: mongo.CommandError{Code: 11000, Message: "E11000 duplicate key error"}}
-		},
+	ctx := context.Background()
+	if err := m1.Initialize(ctx); err != nil {
+		t.Fatalf("m1.Initialize: %v", err)
 	}
-	m := &manager{
-		workerID:      "worker-a",
-		client:        client,
-		database:      "testdb",
-		partitionsCol: partColl,
-		config:        defaultPartitionCfg(4),
-	}
+	defer func() { _ = m1.Stop(ctx) }()
 
-	err := m.tryAcquireOrTakeoverPartition(context.Background(), 2)
-	if err == nil {
-		t.Fatal("expected contention error on E11000, got nil")
+	if err := m2.Initialize(ctx); err != nil {
+		t.Fatalf("m2.Initialize: %v", err)
 	}
+	defer func() { _ = m2.Stop(ctx) }()
 
-	// Success when returning matching WorkerID.
-	partColl.findOneAndUpdateFn = func(_ context.Context, _, _ any) connection.SingleResult {
-		return &fakeSingleResult{doc: Assignment{PartitionID: 2, WorkerID: "worker-a"}}
-	}
-	if err := m.tryAcquireOrTakeoverPartition(context.Background(), 2); err != nil {
-		t.Fatalf("expected acquisition success, got %v", err)
-	}
-
-	// VerifyPartitionOwnership checks MongoDB doc owner.
-	partColl.findOneFn = func(_ context.Context, _ any) connection.SingleResult {
-		return &fakeSingleResult{doc: Assignment{PartitionID: 2, WorkerID: "worker-a"}}
-	}
-	if !m.VerifyPartitionOwnership(context.Background(), 2) {
-		t.Error("expected VerifyPartitionOwnership == true")
-	}
-	partColl.findOneFn = func(_ context.Context, _ any) connection.SingleResult {
-		return &fakeSingleResult{doc: Assignment{PartitionID: 2, WorkerID: "worker-b"}}
-	}
-	if m.VerifyPartitionOwnership(context.Background(), 2) {
-		t.Error("expected VerifyPartitionOwnership == false for other owner")
-	}
-}
-
-func TestResyncPartitions_StopsBeforeReleasingMongoLocks(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		events []string
-	)
-	record := func(ev string) {
-		mu.Lock()
-		events = append(events, ev)
-		mu.Unlock()
-	}
-
-	workersColl := &fakeCollection{
-		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
-			f, _ := filter.(bson.M)
-			// Dead workers query uses $lt; return none.
-			if hb, ok := f["lastHeartbeat"].(bson.M); ok {
-				if _, isLT := hb["$lt"]; isLT {
-					return &fakeCursor{}, nil
-				}
-			}
-			// Active workers list: worker-a (index 0) and worker-b (index 1).
-			return &fakeCursor{
-				docs: []any{
-					WorkerInfo{ID: "worker-a"},
-					WorkerInfo{ID: "worker-b"},
-				},
-			}, nil
-		},
-	}
-
-	partitionsColl := &fakeCollection{
-		deleteOneFn: func(_ context.Context, filter any) (connection.DeleteResult, error) {
-			f := filter.(bson.M)
-			id := f["_id"].(int)
-			switch id {
-			case 2:
-				record("mongo-delete-2")
-			case 3:
-				record("mongo-delete-3")
-			}
-			return &fakeDeleteResult{deleted: 1}, nil
-		},
-		findOneAndUpdateFn: func(_ context.Context, filter, _ any) connection.SingleResult {
-			f := filter.(bson.M)
-			id := f["_id"].(int)
-			return &fakeSingleResult{doc: Assignment{PartitionID: id, WorkerID: "worker-a"}}
-		},
-	}
-
-	db := &fakeDatabase{}
-	client := &fakeClient{db: db}
-	m := &manager{
-		workerID:           "worker-a",
-		client:             client,
-		database:           "testdb",
-		workersCol:         workersColl,
-		partitionsCol:      partitionsColl,
-		config:             defaultPartitionCfg(4),
-		assignedPartitions: []int{0, 1, 2, 3},
-	}
-
-	m.SetBeforeReleaseCallback(func(toRelease []int) {
-		slices.Sort(toRelease)
-		if !slices.Equal(toRelease, []int{2, 3}) {
-			t.Errorf("beforeRelease received %v, want [2 3]", toRelease)
-		}
-		record("before-release")
-	})
-
-	var finalAssigned []int
-	m.SetPartitionsChangedCallback(func(newParts []int) {
-		finalAssigned = slices.Clone(newParts)
-		record("partitions-changed")
-	})
-
-	if err := m.ResyncPartitions(context.Background()); err != nil {
-		t.Fatalf("ResyncPartitions failed: %v", err)
-	}
-
-	if !slices.Equal(finalAssigned, []int{0, 1}) {
-		t.Errorf("finalAssigned = %v, want [0 1]", finalAssigned)
-	}
-
-	// Verify strict split-brain-free ordering: before-release MUST precede mongo-delete-* and partitions-changed MUST come last.
-	beforeIdx := slices.Index(events, "before-release")
-	del2Idx := slices.Index(events, "mongo-delete-2")
-	del3Idx := slices.Index(events, "mongo-delete-3")
-	changedIdx := slices.Index(events, "partitions-changed")
-
-	if beforeIdx == -1 || del2Idx == -1 || del3Idx == -1 || changedIdx == -1 {
-		t.Fatalf("missing expected lifecycle events: %v", events)
-	}
-	if beforeIdx >= del2Idx || beforeIdx >= del3Idx {
-		t.Errorf("before-release must occur BEFORE MongoDB lock deletion! events=%v", events)
-	}
-	if changedIdx <= del2Idx || changedIdx <= del3Idx {
-		t.Errorf("partitions-changed must occur AFTER release & acquire! events=%v", events)
-	}
-}
-
-func TestGetServerTime_HelloAndIsMasterFallback(t *testing.T) {
-	expected := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-
-	calls := 0
-	db := &fakeDatabase{
-		runCommandFn: func(_ context.Context, _ any) connection.SingleResult {
-			calls++
-			if calls == 1 {
-				return &fakeSingleResult{err: errors.New("hello not supported")}
-			}
-			return &fakeSingleResult{doc: bson.M{"localTime": expected}}
-		},
-	}
-	m := &manager{client: &fakeClient{db: db}, database: "testdb"}
-
-	got, err := m.getServerTime(context.Background())
+	topo1, err := m1.CurrentTopology(ctx)
 	if err != nil {
-		t.Fatalf("getServerTime fallback failed: %v", err)
+		t.Fatalf("m1.CurrentTopology: %v", err)
 	}
-	if !got.Equal(expected) {
-		t.Errorf("getServerTime = %v, want %v", got, expected)
+	if !topo1.IsValid() || topo1.MemberIndex != 0 || topo1.TotalMembers != 2 {
+		t.Fatalf("unexpected topo1: %+v", topo1)
 	}
-	if calls != 2 {
-		t.Errorf("expected 2 command calls (hello -> isMaster), got %d", calls)
+
+	// Mark worker-a released; worker-b releases asynchronously after 50ms.
+	tsA := bson.Timestamp{T: 1700000010, I: 1}
+	if err := m1.MarkReleased(ctx, topo1.Epoch, tsA); err != nil {
+		t.Fatalf("m1.MarkReleased: %v", err)
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = m2.MarkReleased(ctx, topo1.Epoch, bson.Timestamp{T: 1700000012, I: 1})
+	}()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	allReleased, topoChanged, err := m1.WaitAllReleased(waitCtx, topo1)
+	if err != nil || !allReleased || topoChanged {
+		t.Fatalf("WaitAllReleased = (%v, %v, %v), want (true, false, nil)", allReleased, topoChanged, err)
+	}
+
+	// Verify WaitAllReleased aborts immediately with topologyChanged=true when a 3rd worker joins mid-barrier.
+	m3 := NewManager("worker-c", client, "shop", cfg)
+	if err := m3.Initialize(ctx); err != nil {
+		t.Fatalf("m3.Initialize: %v", err)
+	}
+	defer func() { _ = m3.Stop(ctx) }()
+
+	allReleased, topoChanged, err = m1.WaitAllReleased(waitCtx, topo1)
+	if err != nil || allReleased || !topoChanged {
+		t.Fatalf("WaitAllReleased after topology shift = (%v, %v, %v), want (false, true, nil)", allReleased, topoChanged, err)
 	}
 }
 
-func TestReleasePartitions_PreservesStateOnFailureForRetry(t *testing.T) {
-	failErr := errors.New("transient delete failure")
-	partColl := &fakeCollection{
-		deleteManyFn: func(_ context.Context, _ any) (connection.DeleteResult, error) {
-			return nil, failErr
-		},
-	}
-	workersColl := &fakeCollection{}
-	m := &manager{
-		workerID:           "worker-a",
-		partitionsCol:      partColl,
-		workersCol:         workersColl,
-		assignedPartitions: []int{0, 1},
-	}
+func TestManager_HeartbeatEvictionAndProactiveFencing(t *testing.T) {
+	col := newFakeWorkersCol()
+	client := &fakeClient{db: &fakeDB{col: col}}
+	cfg := testPartitionConfig()
 
-	if err := m.ReleasePartitions(context.Background()); !errors.Is(err, failErr) {
-		t.Fatalf("expected %v, got %v", failErr, err)
-	}
-	if got := m.GetAssignedPartitions(); !slices.Equal(got, []int{0, 1}) {
-		t.Fatalf("assignedPartitions cleared despite DeleteMany failure: %v", got)
-	}
+	mgr := NewManager("worker-a", client, "shop", cfg).(*manager)
+	var fenced atomic.Int32
+	var healthy atomic.Bool
+	healthy.Store(true)
 
-	// Succeed on retry -> now assignedPartitions is cleared.
-	partColl.deleteManyFn = func(_ context.Context, _ any) (connection.DeleteResult, error) {
-		return &fakeDeleteResult{deleted: 2}, nil
-	}
-	if err := m.ReleasePartitions(context.Background()); err != nil {
-		t.Fatalf("retry ReleasePartitions failed: %v", err)
-	}
-	if got := m.GetAssignedPartitions(); len(got) != 0 {
-		t.Fatalf("expected empty assignedPartitions after successful release, got %v", got)
-	}
-}
+	mgr.SetFenceCallback(func() { fenced.Add(1) })
+	mgr.SetHealthCallback(func(h bool) { healthy.Store(h) })
 
-func TestCleanupDeadWorkersAndOrphanPartitions(t *testing.T) {
-	var deletedDeadWorkers []string
-	var deletedOrphans []int
-	var deadWorkerFilterHasCutoff bool
-	var orphanDeleteHasWorkerID bool
-
-	workersColl := &fakeCollection{
-		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
-			f := filter.(bson.M)
-			if len(f) > 0 {
-				return &fakeCursor{docs: []any{WorkerInfo{ID: "dead-1"}}}, nil
-			}
-			return &fakeCursor{docs: []any{WorkerInfo{ID: "alive-1"}}}, nil
-		},
-		deleteManyFn: func(_ context.Context, filter any) (connection.DeleteResult, error) {
-			f := filter.(bson.M)
-			if _, ok := f["lastHeartbeat"]; ok {
-				deadWorkerFilterHasCutoff = true
-			}
-			in := f["_id"].(bson.M)["$in"].([]string)
-			deletedDeadWorkers = append(deletedDeadWorkers, in...)
-			return &fakeDeleteResult{deleted: int64(len(in))}, nil
-		},
-	}
-
-	partitionsColl := &fakeCollection{
-		findFn: func(_ context.Context, _ any) (connection.Cursor, error) {
-			return &fakeCursor{docs: []any{
-				Assignment{PartitionID: 0, WorkerID: "alive-1"},
-				Assignment{PartitionID: 1, WorkerID: "ghost-worker"},
-			}}, nil
-		},
-		deleteOneFn: func(_ context.Context, filter any) (connection.DeleteResult, error) {
-			f := filter.(bson.M)
-			if f["workerId"] == "ghost-worker" {
-				orphanDeleteHasWorkerID = true
-			}
-			deletedOrphans = append(deletedOrphans, f["_id"].(int))
-			return &fakeDeleteResult{deleted: 1}, nil
-		},
-	}
-
-	m := &manager{
-		workerID:      "alive-1",
-		client:        &fakeClient{db: &fakeDatabase{}},
-		database:      "testdb",
-		workersCol:    workersColl,
-		partitionsCol: partitionsColl,
-		config:        defaultPartitionCfg(4),
-	}
-
-	if err := m.cleanupDeadWorkers(context.Background()); err != nil {
-		t.Fatalf("cleanupDeadWorkers failed: %v", err)
-	}
-	if !slices.Equal(deletedDeadWorkers, []string{"dead-1"}) {
-		t.Errorf("deletedDeadWorkers = %v, want [dead-1]", deletedDeadWorkers)
-	}
-	if !deadWorkerFilterHasCutoff {
-		t.Error("expected cleanupDeadWorkers DeleteMany to include lastHeartbeat < cutoff predicate")
-	}
-	if !slices.Equal(deletedOrphans, []int{1}) || !orphanDeleteHasWorkerID {
-		t.Errorf("deletedOrphans = %v (hasWorkerID=%v), want [1] with workerId predicate", deletedOrphans, orphanDeleteHasWorkerID)
-	}
-}
-
-func TestManager_InitializeAcquireHeartbeatAndStop(t *testing.T) {
-	var (
-		mu             sync.Mutex
-		registered     int
-		unregistered   bool
-		releasedAll    bool
-		heartbeatCalls int
-	)
-
-	metaColl := &fakeCollection{
-		findOneFn: func(_ context.Context, _ any) connection.SingleResult {
-			return &fakeSingleResult{doc: bson.M{"_id": "totalPartition", "totalPartition": 2}}
-		},
-	}
-
-	workersColl := &fakeCollection{
-		updateOneFn: func(_ context.Context, _, update any) (connection.UpdateResult, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			u := update.(bson.M)
-			if _, isSet := u["$set"]; isSet {
-				registered++
-				return &fakeUpdateResult{matched: 1}, nil
-			}
-			heartbeatCalls++
-			// First heartbeat simulates expired/deleted worker doc -> triggers re-registration.
-			if heartbeatCalls == 1 {
-				return &fakeUpdateResult{matched: 0}, nil
-			}
-			return &fakeUpdateResult{matched: 1}, nil
-		},
-		countDocsFn: func(_ context.Context, _ any) (int64, error) { return 1, nil },
-		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
-			f, _ := filter.(bson.M)
-			if hb, ok := f["lastHeartbeat"].(bson.M); ok {
-				if _, isLT := hb["$lt"]; isLT {
-					return &fakeCursor{}, nil
-				}
-			}
-			return &fakeCursor{docs: []any{WorkerInfo{ID: "w1"}}}, nil
-		},
-		deleteOneFn: func(_ context.Context, _ any) (connection.DeleteResult, error) {
-			mu.Lock()
-			unregistered = true
-			mu.Unlock()
-			return &fakeDeleteResult{deleted: 1}, nil
-		},
-	}
-
-	partitionsColl := &fakeCollection{
-		findOneAndUpdateFn: func(_ context.Context, filter, _ any) connection.SingleResult {
-			id := filter.(bson.M)["_id"].(int)
-			return &fakeSingleResult{doc: Assignment{PartitionID: id, WorkerID: "w1"}}
-		},
-		deleteManyFn: func(_ context.Context, _ any) (connection.DeleteResult, error) {
-			mu.Lock()
-			releasedAll = true
-			mu.Unlock()
-			return &fakeDeleteResult{deleted: 2}, nil
-		},
-	}
-
-	db := &fakeDatabase{
-		colls: map[string]*fakeCollection{
-			"workers_cg":               workersColl,
-			"partition_assignments_cg": partitionsColl,
-			"partition_metadata_cg":    metaColl,
-		},
-	}
-	cfg := defaultPartitionCfg(2)
-	cfg.HeartbeatInterval = time.Hour
-	cfg.RebalanceCheckInterval = time.Hour
-
-	mgr := NewManager("w1", &fakeClient{db: db}, "testdb", cfg).(*manager)
 	if err := mgr.Initialize(context.Background()); err != nil {
-		t.Fatalf("Initialize failed: %v", err)
+		t.Fatalf("Initialize: %v", err)
+	}
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	// Simulate eviction by removing worker-a from workers collection.
+	col.mu.Lock()
+	delete(col.members, "worker-a")
+	col.mu.Unlock()
+
+	lastOK := time.Now()
+	mgr.runHeartbeatTick(context.Background(), &lastOK)
+	if fenced.Load() != 1 {
+		t.Fatalf("expected fence callback on eviction, got %d", fenced.Load())
+	}
+	// Worker should have automatically re-registered itself.
+	col.mu.Lock()
+	_, exists := col.members["worker-a"]
+	col.mu.Unlock()
+	if !exists {
+		t.Fatal("expected evicted worker to re-register automatically")
 	}
 
-	parts, err := mgr.AcquirePartitions(context.Background())
-	if err != nil {
-		t.Fatalf("AcquirePartitions failed: %v", err)
+	// Simulate prolonged heartbeat RPC outage exceeding workerTimeout - heartbeatInterval -> proactive fence.
+	col.mu.Lock()
+	col.updateErr = errors.New("network unreachable")
+	col.mu.Unlock()
+
+	staleLastOK := time.Now().Add(-cfg.WorkerTimeout)
+	mgr.runHeartbeatTick(context.Background(), &staleLastOK)
+	if fenced.Load() != 2 {
+		t.Fatalf("expected proactive fence on prolonged heartbeat outage, got %d", fenced.Load())
 	}
-	if !slices.Equal(parts, []int{0, 1}) {
-		t.Fatalf("acquired = %v, want [0 1]", parts)
+	if healthy.Load() {
+		t.Error("expected health callback false during prolonged heartbeat failure")
 	}
 
-	if mgr.assignmentDiffers(0, 1) {
-		t.Error("expected assignmentDiffers == false when owning all expected partitions")
+	col.mu.Lock()
+	col.updateErr = nil
+	col.mu.Unlock()
+}
+
+func TestManager_DeadWorkerPruningAndMonitorCallback(t *testing.T) {
+	col := newFakeWorkersCol()
+	client := &fakeClient{db: &fakeDB{col: col}}
+	cfg := testPartitionConfig()
+
+	// Pre-insert a dead worker with expired heartbeat.
+	col.members["dead-worker"] = MemberInfo{
+		ID:            "dead-worker",
+		LastHeartbeat: time.Now().Add(-5 * time.Second),
 	}
 
-	// Simulate eviction during heartbeat: sendHeartbeat returns evicted=true, runHeartbeatTick fences local partitions and re-registers.
-	var fenced []int
-	mgr.SetBeforeReleaseCallback(func(toRelease []int) {
-		fenced = slices.Clone(toRelease)
+	mgr := NewManager("worker-live", client, "shop", cfg)
+	topoCh := make(chan Topology, 4)
+	mgr.SetTopologyChangedCallback(func(topo Topology) {
+		topoCh <- topo
 	})
-	lastSuccess := time.Now()
-	mgr.runHeartbeatTick(context.Background(), &lastSuccess)
-	if !slices.Equal(fenced, []int{0, 1}) {
-		t.Errorf("expected eviction heartbeat to fence [0 1], got %v", fenced)
-	}
 
-	if _, err := mgr.updatePartitionHeartbeats(context.Background()); err != nil {
-		t.Fatalf("updatePartitionHeartbeats failed: %v", err)
+	if err := mgr.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
 	}
+	defer func() { _ = mgr.Stop(context.Background()) }()
 
 	mgr.StartMonitor()
-	mgr.StopMonitor()
 
-	if err := mgr.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-	// Second Stop is an idempotent no-op.
-	if err := mgr.Stop(context.Background()); err != nil {
-		t.Fatalf("second Stop failed: %v", err)
+	select {
+	case topo := <-topoCh:
+		if topo.TotalMembers != 1 || topo.MemberIndex != 0 || topo.MemberID != "worker-live" {
+			t.Fatalf("unexpected topology after pruning dead worker: %+v", topo)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for topology callback")
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if registered < 2 {
-		t.Errorf("expected re-registration on MatchedCount==0, registered=%d", registered)
-	}
-	if !unregistered || !releasedAll {
-		t.Errorf("expected unregister and releaseAll on Stop: unregistered=%v releasedAll=%v", unregistered, releasedAll)
+	col.mu.Lock()
+	_, deadStillThere := col.members["dead-worker"]
+	col.mu.Unlock()
+	if deadStillThere {
+		t.Error("expected expired dead-worker to be pruned from membership collection")
 	}
 }

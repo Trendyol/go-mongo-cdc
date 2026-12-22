@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -19,74 +21,134 @@ import (
 )
 
 const (
-	fieldID            = "_id"
-	fieldLastHeartbeat = "lastHeartbeat"
-	fieldWorkerID      = "workerId"
-	opSet              = "$set"
-	opCurrentDate      = "$currentDate"
-	opIn               = "$in"
-	opLT               = "$lt"
+	fieldID              = "_id"
+	fieldJoinedAt        = "joinedAt"
+	fieldLastHeartbeat   = "lastHeartbeat"
+	fieldReleasedEpoch   = "releasedEpoch"
+	fieldReleasedAt      = "releasedAt"
+	fieldLastClusterTime = "lastClusterTime"
+	opSet                = "$set"
+	opCurrentDate        = "$currentDate"
+	opLT                 = "$lt"
+	opGTE                = "$gte"
+
+	barrierPollInterval = 200 * time.Millisecond
+	barrierPruneEvery   = time.Second
 )
 
+// Topology represents a point-in-time snapshot of the consumer group membership.
+// Each active member owns exactly one Change Stream slot (MemberIndex out of TotalMembers).
+type Topology struct {
+	MemberID     string
+	MemberIDs    []string
+	Epoch        uint64
+	MemberIndex  int
+	TotalMembers int
+}
+
+// IsValid reports whether the topology contains this member with a non-zero epoch.
+func (t Topology) IsValid() bool {
+	return t.Epoch != 0 && t.TotalMembers > 0 && t.MemberIndex >= 0 && t.MemberIndex < t.TotalMembers
+}
+
+// Equal reports whether two topologies represent the exact same membership assignment.
+func (t Topology) Equal(other Topology) bool {
+	return t.Epoch == other.Epoch &&
+		t.MemberIndex == other.MemberIndex &&
+		t.TotalMembers == other.TotalMembers &&
+		t.MemberID == other.MemberID &&
+		slices.Equal(t.MemberIDs, other.MemberIDs)
+}
+
+// ComputeTopologyEpoch computes a deterministic non-zero 63-bit epoch from the sorted list of active member IDs.
+// Masking to 63 bits guarantees every epoch marshals cleanly into BSON's signed int64 type.
+func ComputeTopologyEpoch(sortedMemberIDs []string) uint64 {
+	if len(sortedMemberIDs) == 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	for _, id := range sortedMemberIDs {
+		_, _ = h.Write([]byte(id))
+		_, _ = h.Write([]byte{0})
+	}
+	sum := h.Sum64() & math.MaxInt64
+	if sum == 0 {
+		return 1
+	}
+	return sum
+}
+
+// HasDepartedMember reports whether any member ID present in prevSorted is absent from nextSorted.
+// Both slices must be sorted in ascending order.
+func HasDepartedMember(prevSorted, nextSorted []string) bool {
+	if len(prevSorted) == 0 {
+		return false
+	}
+	for _, id := range prevSorted {
+		if _, found := slices.BinarySearch(nextSorted, id); !found {
+			return true
+		}
+	}
+	return false
+}
+
+// MemberInfo is persisted per active worker in the membership collection.
+type MemberInfo struct {
+	JoinedAt        time.Time      `bson:"joinedAt"`
+	LastHeartbeat   time.Time      `bson:"lastHeartbeat"`
+	ReleasedAt      time.Time      `bson:"releasedAt,omitempty"`
+	ID              string         `bson:"_id"`
+	LastClusterTime bson.Timestamp `bson:"lastClusterTime,omitempty"`
+	ReleasedEpoch   uint64         `bson:"releasedEpoch,omitempty"`
+}
+
+// Manager coordinates dynamic consumer-group membership, heartbeats, dead-member pruning,
+// proactive heartbeat fencing, and two-phase release barriers.
 type Manager interface {
 	Initialize(ctx context.Context) error
 	StartMonitor()
 	StopMonitor()
-	AcquirePartitions(ctx context.Context) ([]int, error)
-	ReleasePartitions(ctx context.Context) error
-	ResyncPartitions(ctx context.Context) error
-	SetBeforeReleaseCallback(callback func(partitionsToRelease []int))
-	SetPartitionsChangedCallback(callback func(newPartitions []int))
+	CurrentTopology(ctx context.Context) (Topology, error)
+	MarkReleased(ctx context.Context, epoch uint64, lastClusterTime bson.Timestamp) error
+	WaitAllReleased(ctx context.Context, target Topology) (allReleased bool, topologyChanged bool, err error)
+	SetTopologyChangedCallback(callback func(topo Topology))
+	SetFenceCallback(callback func())
 	SetHealthCallback(callback func(healthy bool))
-	VerifyPartitionOwnership(ctx context.Context, partitionID int) bool
-	GetAssignedPartitions() []int
+	GetTopology() Topology
 	Stop(ctx context.Context) error
 }
 
-type WorkerInfo struct {
-	LastHeartbeat      time.Time `bson:"lastHeartbeat"`
-	ID                 string    `bson:"_id"`
-	AssignedPartitions []int     `bson:"assignedPartitions"`
-}
-
-type Assignment struct {
-	AssignedAt    time.Time `bson:"assignedAt"`
-	LastHeartbeat time.Time `bson:"lastHeartbeat"`
-	WorkerID      string    `bson:"workerId"`
-	PartitionID   int       `bson:"_id"`
-}
-
 type manager struct {
-	workersCol           connection.Collection
-	partitionsCol        connection.Collection
-	metadataCol          connection.Collection
-	client               connection.Client
-	heartbeatCancel      context.CancelFunc
-	monitorCancel        context.CancelFunc
-	onBeforeRelease      func(partitionsToRelease []int)
-	onPartitionsChanged  func(newPartitions []int)
-	onHealthChange       func(healthy bool)
-	workerID             string
-	database             string
-	assignedPartitions   []int
-	config               config.PartitionConfig
-	heartbeatWG          sync.WaitGroup
-	monitorWG            sync.WaitGroup
-	rebalanceMu          sync.Mutex
-	mu                   sync.RWMutex
-	lastKnownWorkerCount int
-	isRunning            bool
-	monitorStarted       bool
-	stopped              bool
+	workersCol        connection.Collection
+	client            connection.Client
+	heartbeatCancel   context.CancelFunc
+	monitorCancel     context.CancelFunc
+	triggerMonitorCh  chan struct{}
+	onTopologyChanged func(topo Topology)
+	onFence           func()
+	onHealthChange    func(healthy bool)
+	workerID          string
+	database          string
+	config            config.PartitionConfig
+	currentTopo       Topology
+	lastMemberIDs     []string
+	departureAt       time.Time
+	heartbeatWG       sync.WaitGroup
+	monitorWG         sync.WaitGroup
+	mu                sync.RWMutex
+	isRunning         bool
+	monitorStarted    bool
+	fenced            bool
+	stopped           bool
 }
 
 func NewManager(workerID string, client connection.Client, database string, cfg config.PartitionConfig) Manager {
 	return &manager{
-		workerID:           workerID,
-		client:             client,
-		database:           database,
-		config:             cfg,
-		assignedPartitions: make([]int, 0),
+		workerID:         workerID,
+		client:           client,
+		database:         database,
+		config:           cfg,
+		triggerMonitorCh: make(chan struct{}, 1),
 	}
 }
 
@@ -100,15 +162,9 @@ func (m *manager) Initialize(ctx context.Context) error {
 
 	db := m.client.Database(m.database)
 	m.workersCol = db.CollectionWithReadPref(m.getCollectionName(m.config.WorkersCollection), readpref.Primary())
-	m.partitionsCol = db.CollectionWithReadPref(m.getCollectionName(m.config.PartitionsCollection), readpref.Primary())
-	m.metadataCol = db.CollectionWithReadPref(m.getCollectionName("partition_metadata"), readpref.Primary())
-
-	if err := m.validateAndStoreTotalPartition(ctx); err != nil {
-		return fmt.Errorf("failed to validate totalPartition: %w", err)
-	}
 
 	if err := m.createIndexes(ctx); err != nil {
-		return fmt.Errorf("failed to create indexes: %w", err)
+		return fmt.Errorf("failed to create membership indexes: %w", err)
 	}
 
 	if err := m.registerWorkerWithRetry(ctx); err != nil {
@@ -127,25 +183,19 @@ func (m *manager) Initialize(ctx context.Context) error {
 	m.isRunning = true
 	m.mu.Unlock()
 
-	if _, activeWorkers, err := m.determineWorkerPosition(ctx); err == nil {
-		m.setLastKnownWorkerCount(activeWorkers)
-	}
-
 	m.heartbeatWG.Add(1)
 	go m.heartbeatLoop(hbCtx)
 
 	logger.Log.Info(
-		"Partition manager initialized - workerId: %s, consumerGroup: %s, totalPartitions: %d",
+		"Membership manager initialized - workerId: %s, consumerGroup: %s",
 		m.workerID,
 		m.config.ConsumerGroup,
-		m.config.TotalPartition,
 	)
-
 	return nil
 }
 
-// StartMonitor launches the background rebalance monitor loop. Call this only after any
-// StartupDelay, callback wiring, and initial partition acquisition have completed.
+// StartMonitor launches the background topology monitor loop. Call this only after
+// initial bootstrap and callback wiring have completed.
 func (m *manager) StartMonitor() {
 	m.mu.Lock()
 	if !m.isRunning || m.stopped || m.monitorStarted {
@@ -158,10 +208,10 @@ func (m *manager) StartMonitor() {
 	m.monitorWG.Add(1)
 	m.mu.Unlock()
 
-	go m.runRebalanceMonitor(monCtx)
+	go m.runTopologyMonitor(monCtx)
 }
 
-// StopMonitor stops the rebalance monitor and waits for any in-flight rebalance to complete.
+// StopMonitor stops the topology monitor loop and waits for it to exit.
 func (m *manager) StopMonitor() {
 	m.mu.Lock()
 	cancel := m.monitorCancel
@@ -172,71 +222,17 @@ func (m *manager) StopMonitor() {
 		cancel()
 	}
 	m.monitorWG.Wait()
-
-	// Ensure any concurrent ResyncPartitions call has exited before stream teardown proceeds.
-	m.rebalanceMu.Lock()
-	m.rebalanceMu.Unlock() //nolint:staticcheck // Intentional barrier to wait for in-flight rebalance.
 }
 
 func (m *manager) getCollectionName(baseName string) string {
 	return fmt.Sprintf("%s_%s", baseName, m.config.ConsumerGroup)
 }
 
-func (m *manager) validateAndStoreTotalPartition(ctx context.Context) error {
-	type metadata struct {
-		ID             string `bson:"_id"`
-		ConsumerGroup  string `bson:"consumerGroup"`
-		TotalPartition int    `bson:"totalPartition"`
+func (m *manager) triggerMonitor() {
+	select {
+	case m.triggerMonitorCh <- struct{}{}:
+	default:
 	}
-
-	filter := bson.M{fieldID: "totalPartition"}
-	var existing metadata
-	err := m.metadataCol.FindOne(ctx, filter).Decode(&existing)
-
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		doc := metadata{
-			ID:             "totalPartition",
-			TotalPartition: m.config.TotalPartition,
-			ConsumerGroup:  m.config.ConsumerGroup,
-		}
-		_, insertErr := m.metadataCol.InsertOne(ctx, doc)
-		if insertErr != nil {
-			if mongo.IsDuplicateKeyError(insertErr) {
-				var recheck metadata
-				if recheckErr := m.metadataCol.FindOne(ctx, filter).Decode(&recheck); recheckErr != nil {
-					return fmt.Errorf("failed to recheck totalPartition after duplicate key: %w", recheckErr)
-				}
-				if recheck.TotalPartition != m.config.TotalPartition {
-					return fmt.Errorf(
-						"totalPartition cannot be changed after initial setup - stored: %d, config: %d",
-						recheck.TotalPartition,
-						m.config.TotalPartition,
-					)
-				}
-				logger.Log.Debug("totalPartition validation passed (concurrent insert) - totalPartition: %d, consumerGroup: %s",
-					m.config.TotalPartition, m.config.ConsumerGroup)
-				return nil
-			}
-			return fmt.Errorf("failed to store initial totalPartition: %w", insertErr)
-		}
-		logger.Log.Debug("Stored initial totalPartition: %d for consumerGroup: %s", m.config.TotalPartition, m.config.ConsumerGroup)
-		return nil
-	}
-
-	if err != nil {
-		return fmt.Errorf("failed to check existing totalPartition: %w", err)
-	}
-
-	if existing.TotalPartition != m.config.TotalPartition {
-		return fmt.Errorf(
-			"totalPartition cannot be changed after initial setup - stored: %d, config: %d",
-			existing.TotalPartition,
-			m.config.TotalPartition,
-		)
-	}
-
-	logger.Log.Debug("totalPartition validation passed: %d for consumerGroup: %s", m.config.TotalPartition, m.config.ConsumerGroup)
-	return nil
 }
 
 func (m *manager) createIndexes(ctx context.Context) error {
@@ -246,32 +242,12 @@ func (m *manager) createIndexes(ctx context.Context) error {
 			Options: options.Index().SetName("lastHeartbeat_1"),
 		},
 	}
-
-	partitionIndexes := []mongo.IndexModel{
-		{
-			Keys:    bson.D{{Key: fieldWorkerID, Value: 1}},
-			Options: options.Index().SetName("workerId_1"),
-		},
-		{
-			Keys:    bson.D{{Key: fieldLastHeartbeat, Value: 1}},
-			Options: options.Index().SetName("lastHeartbeat_1"),
-		},
-	}
-
-	if _, err := m.workersCol.Indexes().CreateMany(ctx, workerIndexes); err != nil {
-		return err
-	}
-
-	if _, err := m.partitionsCol.Indexes().CreateMany(ctx, partitionIndexes); err != nil {
-		return err
-	}
-
-	return nil
+	_, err := m.workersCol.Indexes().CreateMany(ctx, workerIndexes)
+	return err
 }
 
 func (m *manager) registerWorkerWithRetry(ctx context.Context) error {
 	b := backoff.New(backoff.DefaultConfig)
-
 	for {
 		err := m.registerWorker(ctx)
 		if err == nil {
@@ -298,32 +274,17 @@ func (m *manager) registerWorker(ctx context.Context) error {
 		serverTime = time.Now()
 	}
 
-	worker := WorkerInfo{
-		ID:                 m.workerID,
-		AssignedPartitions: m.GetAssignedPartitions(),
-		LastHeartbeat:      serverTime,
-	}
-
 	filter := bson.M{fieldID: m.workerID}
-	update := bson.M{opSet: worker}
+	update := bson.M{
+		opSet: bson.M{
+			fieldJoinedAt:      serverTime,
+			fieldLastHeartbeat: serverTime,
+			fieldReleasedEpoch: uint64(0),
+		},
+	}
 	opts := options.UpdateOne().SetUpsert(true)
-
-	result, err := m.workersCol.UpdateOne(ctx, filter, update, opts)
-	if err != nil {
-		return err
-	}
-
-	if result != nil {
-		logger.Log.Debug(
-			"Worker registered - workerId: %s, matched: %d, modified: %d, upserted: %v",
-			m.workerID,
-			result.MatchedCount(),
-			result.ModifiedCount(),
-			result.UpsertedID() != nil,
-		)
-	}
-
-	return nil
+	_, err = m.workersCol.UpdateOne(ctx, filter, update, opts)
+	return err
 }
 
 func (m *manager) heartbeatLoop(runCtx context.Context) {
@@ -361,30 +322,22 @@ func (m *manager) runHeartbeatTick(runCtx context.Context, lastSuccess *time.Tim
 
 	*lastSuccess = time.Now()
 	if evicted {
-		logger.Log.Warn("Worker eviction detected during heartbeat; fencing all local partitions - workerId: %s", m.workerID)
+		logger.Log.Warn("Worker eviction detected during heartbeat; fencing local stream - workerId: %s", m.workerID)
 		m.notifyHealth(false)
-		m.fencePartitions(m.GetAssignedPartitions())
+		m.fenceLocalWorker()
 		if regErr := m.registerWorker(ctx); regErr != nil {
 			logger.Log.Error("Failed to re-register evicted worker: %v", regErr)
 			return
 		}
+		m.clearFenced()
+		m.triggerMonitor()
 		m.notifyHealth(true)
 		return
 	}
 
-	lostPartitions, err := m.updatePartitionHeartbeats(ctx)
-	if err != nil {
-		if runCtx.Err() != nil {
-			return
-		}
-		logger.Log.Error("Failed to update partition heartbeats: %v", err)
-		return
+	if m.clearFenced() {
+		m.triggerMonitor()
 	}
-	if len(lostPartitions) > 0 {
-		logger.Log.Warn("Lost ownership of partitions %v; fencing local streams - workerId: %s", lostPartitions, m.workerID)
-		m.fencePartitions(lostPartitions)
-	}
-
 	m.notifyHealth(true)
 }
 
@@ -395,41 +348,33 @@ func (m *manager) handleHeartbeatFailure(lastSuccess time.Time) {
 	}
 	fenceThreshold := m.config.WorkerTimeout - m.config.HeartbeatInterval
 	if fenceThreshold > 0 && elapsed >= fenceThreshold {
-		if owned := m.GetAssignedPartitions(); len(owned) > 0 {
-			logger.Log.Warn(
-				"Heartbeat failure approaching workerTimeout (%v >= %v); proactively fencing partitions %v",
-				elapsed, fenceThreshold, owned,
-			)
-			m.fencePartitions(owned)
-		}
+		logger.Log.Warn(
+			"Heartbeat failure approaching workerTimeout (%v >= %v); proactively fencing worker %s",
+			elapsed, fenceThreshold, m.workerID,
+		)
+		m.fenceLocalWorker()
 	}
 }
 
-func (m *manager) fencePartitions(partitionsToFence []int) {
-	if len(partitionsToFence) == 0 {
-		return
-	}
-	m.rebalanceMu.Lock()
-	defer m.rebalanceMu.Unlock()
-
-	if beforeRelease := m.getBeforeReleaseCallback(); beforeRelease != nil {
-		beforeRelease(partitionsToFence)
-	}
-
-	fenceSet := make(map[int]struct{}, len(partitionsToFence))
-	for _, p := range partitionsToFence {
-		fenceSet[p] = struct{}{}
-	}
-
+func (m *manager) fenceLocalWorker() {
 	m.mu.Lock()
-	remaining := make([]int, 0, len(m.assignedPartitions))
-	for _, p := range m.assignedPartitions {
-		if _, fenced := fenceSet[p]; !fenced {
-			remaining = append(remaining, p)
-		}
-	}
-	m.assignedPartitions = remaining
+	alreadyFenced := m.fenced
+	m.fenced = true
+	m.currentTopo = Topology{}
+	fenceCB := m.onFence
 	m.mu.Unlock()
+
+	if !alreadyFenced && fenceCB != nil {
+		fenceCB()
+	}
+}
+
+func (m *manager) clearFenced() bool {
+	m.mu.Lock()
+	wasFenced := m.fenced
+	m.fenced = false
+	m.mu.Unlock()
+	return wasFenced
 }
 
 func (m *manager) sendHeartbeat(ctx context.Context) (evicted bool, err error) {
@@ -444,673 +389,322 @@ func (m *manager) sendHeartbeat(ctx context.Context) (evicted bool, err error) {
 	if err != nil {
 		return false, err
 	}
-
 	if result != nil && result.MatchedCount() == 0 {
 		return true, nil
 	}
-
 	return false, nil
 }
 
-func (m *manager) updatePartitionHeartbeats(ctx context.Context) ([]int, error) {
-	partitions := m.GetAssignedPartitions()
-	if len(partitions) == 0 {
-		return nil, nil
-	}
-
-	filter := bson.M{
-		fieldID:       bson.M{opIn: partitions},
-		fieldWorkerID: m.workerID,
-	}
-	update := bson.M{
-		opCurrentDate: bson.M{
-			fieldLastHeartbeat: true,
-		},
-	}
-
-	result, err := m.partitionsCol.UpdateMany(ctx, filter, update)
-	if err != nil {
-		return nil, err
-	}
-	if result == nil || result.MatchedCount() >= int64(len(partitions)) {
-		return nil, nil
-	}
-
-	// Some locally tracked partitions are no longer owned by this worker in MongoDB; find which ones.
-	var lost []int
-	for _, pid := range partitions {
-		if !m.VerifyPartitionOwnership(ctx, pid) {
-			lost = append(lost, pid)
-		}
-	}
-	return lost, nil
-}
-
-func (m *manager) runRebalanceMonitor(runCtx context.Context) {
+func (m *manager) runTopologyMonitor(runCtx context.Context) {
 	defer m.monitorWG.Done()
 
-	logger.Log.Debug("Starting worker changes monitoring")
-
+	logger.Log.Debug("Starting membership topology monitor")
 	ticker := time.NewTicker(m.config.RebalanceCheckInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-runCtx.Done():
-			logger.Log.Debug("Stopping worker changes monitoring")
+			logger.Log.Debug("Stopping membership topology monitor")
 			return
+		case <-m.triggerMonitorCh:
+			m.pollAndNotifyTopology(runCtx)
 		case <-ticker.C:
-			m.triggerRebalanceIfNeeded(runCtx)
+			m.pollAndNotifyTopology(runCtx)
 		}
 	}
 }
 
-func (m *manager) triggerRebalanceIfNeeded(runCtx context.Context) {
+func (m *manager) pollAndNotifyTopology(runCtx context.Context) {
 	ctx, cancel := context.WithTimeout(runCtx, 30*time.Second)
 	defer cancel()
 
-	if err := m.cleanupDeadWorkers(ctx); err != nil {
-		if runCtx.Err() != nil {
-			return
-		}
-		logger.Log.Warn("Failed to cleanup dead workers during rebalance check: %v", err)
-	}
-
-	workerIndex, currentWorkerCount, err := m.determineWorkerPosition(ctx)
+	topo, err := m.CurrentTopology(ctx)
 	if err != nil {
-		if runCtx.Err() != nil {
-			return
-		}
-		logger.Log.Error("Failed to determine worker position: %v", err)
-		return
-	}
-
-	lastKnownWorkerCount := m.getLastKnownWorkerCount()
-	needsRebalance := currentWorkerCount != lastKnownWorkerCount || m.assignmentDiffers(workerIndex, currentWorkerCount)
-
-	if !needsRebalance {
-		return
-	}
-
-	if currentWorkerCount != lastKnownWorkerCount {
-		logger.Log.Debug("Worker count change detected - previousCount: %d, currentCount: %d", lastKnownWorkerCount, currentWorkerCount)
-	} else {
-		logger.Log.Debug("Retrying partition acquisition - workerCount: %d", currentWorkerCount)
-	}
-
-	if err := m.ResyncPartitions(ctx); err != nil {
 		if runCtx.Err() == nil {
-			logger.Log.Error("Failed to refresh partitions - workerCount: %d, error: %v", currentWorkerCount, err)
+			logger.Log.Error("Failed to refresh membership topology: %v", err)
 		}
-	} else {
-		logger.Log.Info("Successfully rebalanced partitions - workerCount: %d", currentWorkerCount)
-		m.setLastKnownWorkerCount(currentWorkerCount)
-	}
-}
-
-func (m *manager) assignmentDiffers(workerIndex, activeWorkers int) bool {
-	currentPartitions := m.GetAssignedPartitions()
-	expectedPartitions := m.calculateExpectedPartitionsForWorker(workerIndex, activeWorkers)
-
-	if len(currentPartitions) != len(expectedPartitions) {
-		return true
-	}
-
-	expectedSet := make(map[int]struct{}, len(expectedPartitions))
-	for _, p := range expectedPartitions {
-		expectedSet[p] = struct{}{}
-	}
-	for _, p := range currentPartitions {
-		if _, ok := expectedSet[p]; !ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *manager) AcquirePartitions(ctx context.Context) ([]int, error) {
-	m.rebalanceMu.Lock()
-	defer m.rebalanceMu.Unlock()
-
-	return m.acquirePartitionsLocked(ctx)
-}
-
-func (m *manager) acquirePartitionsLocked(ctx context.Context) ([]int, error) {
-	logger.Log.Debug("Starting partition acquisition - workerId: %s", m.workerID)
-
-	if err := m.cleanupDeadWorkers(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		logger.Log.Error("Failed to cleanup dead workers: %v", err)
-	}
-
-	workerIndex, activeWorkers, err := m.determineWorkerPosition(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to determine worker position: %w", err)
-	}
-
-	expectedPartitions := m.calculateExpectedPartitionsForWorker(workerIndex, activeWorkers)
-	acquiredPartitions := make([]int, 0, len(expectedPartitions))
-	failedPartitions := make([]int, 0)
-
-	for _, partitionID := range expectedPartitions {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := m.tryAcquireOrTakeoverPartitionWithRetry(ctx, partitionID); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			logger.Log.Debug("Failed to acquire partition %d after retries: %v", partitionID, err)
-			failedPartitions = append(failedPartitions, partitionID)
-			continue
-		}
-		acquiredPartitions = append(acquiredPartitions, partitionID)
-		logger.Log.Debug("Successfully acquired partition %d - workerId: %s", partitionID, m.workerID)
-	}
-
-	if len(failedPartitions) > 0 {
-		logger.Log.Debug("Failed to acquire some partitions - failed: %v, acquired: %v", failedPartitions, acquiredPartitions)
+		return
 	}
 
 	m.mu.Lock()
-	m.assignedPartitions = slices.Clone(acquiredPartitions)
+	if m.fenced {
+		m.mu.Unlock()
+		return
+	}
+	changed := !m.currentTopo.Equal(topo)
+	if changed {
+		if HasDepartedMember(m.lastMemberIDs, topo.MemberIDs) {
+			m.departureAt = time.Now()
+		}
+		m.lastMemberIDs = slices.Clone(topo.MemberIDs)
+		m.currentTopo = topo
+	}
+	cb := m.onTopologyChanged
 	m.mu.Unlock()
 
-	if err := m.updateWorkerPartitions(ctx, acquiredPartitions); err != nil {
-		logger.Log.Error("Failed to update worker partitions: %v", err)
+	if changed {
+		logger.Log.Info(
+			"Membership topology changed - epoch: %d, memberIndex: %d/%d, members: %d",
+			topo.Epoch, topo.MemberIndex, topo.TotalMembers, len(topo.MemberIDs),
+		)
+		if cb != nil {
+			cb(topo)
+		}
 	}
-
-	return acquiredPartitions, nil
 }
 
-func (m *manager) calculateExpectedPartitionsForWorker(workerIndex, activeWorkers int) []int {
-	if activeWorkers <= 0 {
-		activeWorkers = 1
-	}
-	if workerIndex < 0 {
-		return nil
+// CurrentTopology prunes expired workers, reads the sorted active member list, and builds this worker's Topology.
+func (m *manager) CurrentTopology(ctx context.Context) (Topology, error) {
+	if err := m.pruneDeadWorkers(ctx); err != nil && ctx.Err() != nil {
+		return Topology{}, err
 	}
 
-	totalPartitions := m.config.TotalPartition
-	partitionsPerWorker := totalPartitions / activeWorkers
-	extraPartitions := totalPartitions % activeWorkers
+	b := backoff.New(backoff.DefaultConfig)
+	for {
+		members, err := m.listActiveMembers(ctx)
+		if err != nil {
+			return Topology{}, err
+		}
 
-	startPartition := workerIndex * partitionsPerWorker
-	endPartition := startPartition + partitionsPerWorker
+		topo := buildTopology(m.workerID, members)
+		if topo.IsValid() {
+			return topo, nil
+		}
 
-	if workerIndex < extraPartitions {
-		startPartition += workerIndex
-		endPartition += workerIndex + 1
-	} else {
-		startPartition += extraPartitions
-		endPartition += extraPartitions
+		if evicted, hbErr := m.sendHeartbeat(ctx); hbErr != nil {
+			logger.Log.Error("Failed to send heartbeat while refreshing topology: %v", hbErr)
+		} else if evicted {
+			if regErr := m.registerWorker(ctx); regErr != nil {
+				logger.Log.Error("Failed to re-register worker while refreshing topology: %v", regErr)
+			}
+		}
+
+		attempts := b.Attempts()
+		if sleepErr := b.Sleep(ctx); sleepErr != nil {
+			if errors.Is(sleepErr, backoff.ErrMaxRetriesExceeded) {
+				return Topology{}, fmt.Errorf("worker %s not found in active membership after %d attempts", m.workerID, attempts)
+			}
+			return Topology{}, sleepErr
+		}
 	}
-
-	expectedPartitions := make([]int, 0, max(0, endPartition-startPartition))
-	for i := startPartition; i < endPartition && i < totalPartitions; i++ {
-		expectedPartitions = append(expectedPartitions, i)
-	}
-	return expectedPartitions
 }
 
-func (m *manager) cleanupDeadWorkers(ctx context.Context) error {
+func (m *manager) pruneDeadWorkers(ctx context.Context) error {
 	serverTime, err := m.getServerTime(ctx)
 	if err != nil {
-		logger.Log.Warn("Failed to get server time for cleanup, falling back to local time: %v", err)
+		logger.Log.Warn("Failed to get server time for dead-worker cleanup, falling back to local time: %v", err)
 		serverTime = time.Now()
 	}
 
 	cutoff := serverTime.Add(-m.config.WorkerTimeout)
 	filter := bson.M{fieldLastHeartbeat: bson.M{opLT: cutoff}}
-	cursor, err := m.workersCol.Find(ctx, filter)
+	result, err := m.workersCol.DeleteMany(ctx, filter)
 	if err != nil {
+		logger.Log.Warn("Failed to prune dead workers: %v", err)
 		return err
 	}
-	defer func() {
-		_ = cursor.Close(ctx)
-	}()
-
-	var deadWorkerIDs []string
-	for cursor.Next(ctx) {
-		var worker WorkerInfo
-		if err := cursor.Decode(&worker); err != nil {
-			continue
-		}
-		deadWorkerIDs = append(deadWorkerIDs, worker.ID)
+	if result != nil && result.DeletedCount() > 0 {
+		logger.Log.Info("Pruned %d expired worker(s) from membership", result.DeletedCount())
 	}
-	if err := cursor.Err(); err != nil {
-		return err
-	}
-
-	if len(deadWorkerIDs) > 0 {
-		logger.Log.Debug("Found dead workers, cleaning up - workerIds: %v, cutoff: %v", deadWorkerIDs, cutoff)
-
-		// Include lastHeartbeat < cutoff atomically so a recovering worker's fresh locks are never deleted.
-		partitionFilter := bson.M{
-			fieldWorkerID:      bson.M{opIn: deadWorkerIDs},
-			fieldLastHeartbeat: bson.M{opLT: cutoff},
-		}
-		if partitionResult, err := m.partitionsCol.DeleteMany(ctx, partitionFilter); err != nil {
-			logger.Log.Error("Failed to release dead worker partitions: %v", err)
-		} else if partitionResult != nil {
-			logger.Log.Debug("Released %d partitions from dead workers", partitionResult.DeletedCount())
-		}
-
-		workerFilter := bson.M{
-			fieldID:            bson.M{opIn: deadWorkerIDs},
-			fieldLastHeartbeat: bson.M{opLT: cutoff},
-		}
-		if workerResult, err := m.workersCol.DeleteMany(ctx, workerFilter); err != nil {
-			logger.Log.Error("Failed to delete dead workers: %v", err)
-		} else if workerResult != nil {
-			logger.Log.Debug("Deleted %d dead workers", workerResult.DeletedCount())
-		}
-	}
-
-	if err := m.cleanupOrphanPartitions(ctx); err != nil {
-		logger.Log.Error("Failed to cleanup orphan partitions: %v", err)
-	}
-
 	return nil
 }
 
-// cleanupOrphanPartitions reads partitions BEFORE active workers so any worker that registers
-// and acquires a partition concurrently is guaranteed to appear in activeWorkerIDs, and deletes
-// each orphan conditionally by both (_id, workerId) so live takeovers are never deleted.
-func (m *manager) cleanupOrphanPartitions(ctx context.Context) error {
-	partitionsCursor, err := m.partitionsCol.Find(ctx, bson.M{})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = partitionsCursor.Close(ctx)
-	}()
-
-	var assignments []Assignment
-	for partitionsCursor.Next(ctx) {
-		var assignment Assignment
-		if err := partitionsCursor.Decode(&assignment); err != nil {
-			continue
-		}
-		assignments = append(assignments, assignment)
-	}
-	if err := partitionsCursor.Err(); err != nil {
-		return err
-	}
-
-	if len(assignments) == 0 {
-		return nil
-	}
-
-	activeWorkersCursor, err := m.workersCol.Find(ctx, bson.M{})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = activeWorkersCursor.Close(ctx)
-	}()
-
-	activeWorkerIDs := make(map[string]struct{})
-	for activeWorkersCursor.Next(ctx) {
-		var worker WorkerInfo
-		if err := activeWorkersCursor.Decode(&worker); err != nil {
-			continue
-		}
-		activeWorkerIDs[worker.ID] = struct{}{}
-	}
-	if err := activeWorkersCursor.Err(); err != nil {
-		return err
-	}
-
-	for _, assignment := range assignments {
-		if _, ok := activeWorkerIDs[assignment.WorkerID]; ok {
-			continue
-		}
-		orphanFilter := bson.M{
-			fieldID:       assignment.PartitionID,
-			fieldWorkerID: assignment.WorkerID,
-		}
-		if _, err := m.partitionsCol.DeleteOne(ctx, orphanFilter); err != nil {
-			logger.Log.Error("Failed to delete orphan partition %d: %v", assignment.PartitionID, err)
-			return err
-		}
-	}
-
-	return nil
-}
-
-// determineWorkerPosition queries the sorted active workers list once and returns this worker's
-// zero-based index along with the total active worker count from the same snapshot.
-func (m *manager) determineWorkerPosition(ctx context.Context) (workerIndex, activeWorkers int, err error) {
-	b := backoff.New(backoff.DefaultConfig)
-
-	for {
-		serverTime, srvErr := m.getServerTime(ctx)
-		if srvErr != nil {
-			logger.Log.Warn("Failed to get server time for worker position, falling back to local time: %v", srvErr)
-			serverTime = time.Now()
-		}
-
-		cutoff := serverTime.Add(-m.config.WorkerTimeout)
-		filter := bson.M{fieldLastHeartbeat: bson.M{"$gte": cutoff}}
-		opts := options.Find().SetSort(bson.D{{Key: fieldID, Value: 1}})
-
-		cursor, findErr := m.workersCol.Find(ctx, filter, opts)
-		if findErr != nil {
-			return -1, 0, findErr
-		}
-
-		var allWorkers []string
-		index := -1
-		total := 0
-
-		for cursor.Next(ctx) {
-			var worker WorkerInfo
-			if decErr := cursor.Decode(&worker); decErr != nil {
-				_ = cursor.Close(ctx)
-				return -1, 0, decErr
-			}
-
-			allWorkers = append(allWorkers, worker.ID)
-			if worker.ID == m.workerID {
-				index = total
-			}
-			total++
-		}
-		cursorErr := cursor.Err()
-		_ = cursor.Close(ctx)
-		if cursorErr != nil {
-			return -1, 0, cursorErr
-		}
-
-		if index >= 0 {
-			return index, total, nil
-		}
-
-		attempts := b.Attempts()
-		logger.Log.Warn(
-			"Worker not found in active workers list, retrying - myWorkerId: %s, allActiveWorkers: %v, attempt: %d/%d",
-			m.workerID,
-			allWorkers,
-			attempts+1,
-			b.Config.MaxRetries,
-		)
-
-		if evicted, hbErr := m.sendHeartbeat(ctx); hbErr != nil {
-			logger.Log.Error("Failed to send heartbeat during worker position retry: %v", hbErr)
-		} else if evicted {
-			if regErr := m.registerWorker(ctx); regErr != nil {
-				logger.Log.Error("Failed to re-register worker during worker position retry: %v", regErr)
-			}
-		}
-
-		if sleepErr := b.Sleep(ctx); sleepErr != nil {
-			if errors.Is(sleepErr, backoff.ErrMaxRetriesExceeded) {
-				logger.Log.Error("Worker not found in active workers list after %d attempts - myWorkerId: %s", attempts, m.workerID)
-				return -1, 0, fmt.Errorf("worker not found in active workers list after %d attempts", attempts)
-			}
-			return -1, 0, sleepErr
-		}
-	}
-}
-
-func (m *manager) tryAcquireOrTakeoverPartitionWithRetry(ctx context.Context, partitionID int) error {
-	const (
-		maxRetries = 3
-		retryDelay = 200 * time.Millisecond
-	)
-
-	var lastErr error
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err := m.tryAcquireOrTakeoverPartition(ctx, partitionID)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-
-		if attempt == maxRetries {
-			break
-		}
-
-		timer := time.NewTimer(retryDelay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-
-	return fmt.Errorf("failed to acquire partition %d after %d attempts: %w", partitionID, maxRetries, lastErr)
-}
-
-func (m *manager) tryAcquireOrTakeoverPartition(ctx context.Context, partitionID int) error {
+func (m *manager) listActiveMembers(ctx context.Context) ([]MemberInfo, error) {
 	serverTime, err := m.getServerTime(ctx)
 	if err != nil {
-		logger.Log.Warn("Failed to get server time for partition acquisition, falling back to local time: %v", err)
+		logger.Log.Warn("Failed to get server time for active members, falling back to local time: %v", err)
 		serverTime = time.Now()
 	}
 
 	cutoff := serverTime.Add(-m.config.WorkerTimeout)
+	filter := bson.M{fieldLastHeartbeat: bson.M{opGTE: cutoff}}
+	opts := options.Find().SetSort(bson.D{{Key: fieldID, Value: 1}})
 
-	filter := bson.M{
-		fieldID: partitionID,
-		"$or": []bson.M{
-			{fieldLastHeartbeat: bson.M{opLT: cutoff}},
-			{fieldWorkerID: m.workerID},
-		},
-	}
-
-	update := bson.M{
-		opSet: bson.M{
-			"partitionId": partitionID,
-			fieldWorkerID: m.workerID,
-		},
-		opCurrentDate: bson.M{
-			"assignedAt":       true,
-			fieldLastHeartbeat: true,
-		},
-	}
-	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
-
-	var result Assignment
-	err = m.partitionsCol.FindOneAndUpdate(ctx, filter, update, opts).Decode(&result)
+	cursor, err := m.workersCol.Find(ctx, filter, opts)
 	if err != nil {
-		// When another active worker owns _id=partitionID, the filter misses and upsert hits E11000.
-		if errors.Is(err, mongo.ErrNoDocuments) || mongo.IsDuplicateKeyError(err) {
-			logger.Log.Debug("Partition %d is owned by another active worker", partitionID)
-			return fmt.Errorf("partition %d is already owned by another active worker", partitionID)
-		}
-		return fmt.Errorf("failed to acquire partition %d: %w", partitionID, err)
+		return nil, err
 	}
+	defer func() {
+		_ = cursor.Close(ctx)
+	}()
 
-	if result.WorkerID == m.workerID {
-		logger.Log.Debug("Successfully acquired partition %d", partitionID)
+	var members []MemberInfo
+	for cursor.Next(ctx) {
+		var member MemberInfo
+		if decErr := cursor.Decode(&member); decErr != nil {
+			return nil, decErr
+		}
+		members = append(members, member)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+func buildTopology(selfID string, sortedMembers []MemberInfo) Topology {
+	ids := make([]string, 0, len(sortedMembers))
+	idx := -1
+	for i, member := range sortedMembers {
+		ids = append(ids, member.ID)
+		if member.ID == selfID {
+			idx = i
+		}
+	}
+	return Topology{
+		Epoch:        ComputeTopologyEpoch(ids),
+		MemberID:     selfID,
+		MemberIDs:    ids,
+		MemberIndex:  idx,
+		TotalMembers: len(ids),
+	}
+}
+
+// MarkReleased records that this worker has stopped any prior-epoch Change Stream, drained
+// in-flight events, flushed its checkpoint, and is ready to enter target epoch.
+func (m *manager) MarkReleased(ctx context.Context, epoch uint64, lastClusterTime bson.Timestamp) error {
+	if epoch == 0 {
 		return nil
 	}
-
-	return fmt.Errorf("partition %d was acquired by another worker during operation", partitionID)
-}
-
-func (m *manager) releasePartition(ctx context.Context, partitionID int) error {
-	filter := bson.M{
-		fieldID:       partitionID,
-		fieldWorkerID: m.workerID,
+	setFields := bson.M{
+		fieldReleasedEpoch: epoch,
 	}
-
-	result, err := m.partitionsCol.DeleteOne(ctx, filter)
-	if err != nil {
-		return fmt.Errorf("failed to release partition %d: %w", partitionID, err)
+	if lastClusterTime != (bson.Timestamp{}) {
+		setFields[fieldLastClusterTime] = lastClusterTime
 	}
-
-	if result != nil && result.DeletedCount() == 0 {
-		logger.Log.Warn("Partition was not owned by this worker during release - partition %d, workerId: %s", partitionID, m.workerID)
-	} else {
-		logger.Log.Debug("Successfully released partition %d - workerId: %s", partitionID, m.workerID)
-	}
-
-	return nil
-}
-
-func (m *manager) updateWorkerPartitions(ctx context.Context, partitions []int) error {
 	filter := bson.M{fieldID: m.workerID}
 	update := bson.M{
-		opSet: bson.M{
-			"assignedPartitions": partitions,
-		},
+		opSet: setFields,
 		opCurrentDate: bson.M{
+			fieldReleasedAt:    true,
 			fieldLastHeartbeat: true,
 		},
 	}
 
-	_, err := m.workersCol.UpdateOne(ctx, filter, update)
-	if err != nil {
-		logger.Log.Error("Failed to update worker partitions - workerId: %s, partitions: %v, error: %v", m.workerID, partitions, err)
-		return err
+	b := backoff.New(backoff.FastConfig)
+	for {
+		res, err := m.workersCol.UpdateOne(ctx, filter, update)
+		if err == nil {
+			if res != nil && res.MatchedCount() == 0 {
+				// Worker doc disappeared (e.g. brief eviction); re-register and mark released.
+				if regErr := m.registerWorker(ctx); regErr != nil {
+					return regErr
+				}
+				continue
+			}
+			return nil
+		}
+		if sleepErr := b.Sleep(ctx); sleepErr != nil {
+			if errors.Is(sleepErr, backoff.ErrMaxRetriesExceeded) {
+				return fmt.Errorf("mark released epoch %d: %w", epoch, err)
+			}
+			return sleepErr
+		}
 	}
-	return nil
 }
 
-// ResyncPartitions performs a split-brain-free rebalance:
-// 1) Stops local stream workers and flushes checkpoints for surrendered partitions BEFORE releasing their locks in MongoDB.
-// 2) Acquires newly expected partitions in MongoDB.
-// 3) Starts local stream workers for the new assignment set.
-func (m *manager) ResyncPartitions(ctx context.Context) error {
-	m.rebalanceMu.Lock()
-	defer m.rebalanceMu.Unlock()
-
-	if err := m.cleanupDeadWorkers(ctx); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		logger.Log.Error("Failed to cleanup dead workers during resync: %v", err)
+// WaitAllReleased blocks until every active member in target has published ReleasedEpoch == target.Epoch
+// (and any configured RebalanceDelay after a peer departure has elapsed), or returns topologyChanged=true
+// immediately if the live membership shifts to a newer epoch.
+func (m *manager) WaitAllReleased(ctx context.Context, target Topology) (allReleased, topologyChanged bool, err error) {
+	if !target.IsValid() {
+		return false, true, nil
 	}
 
-	workerIndex, activeWorkers, err := m.determineWorkerPosition(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to determine worker position: %w", err)
-	}
+	ticker := time.NewTicker(barrierPollInterval)
+	defer ticker.Stop()
 
-	expectedPartitions := m.calculateExpectedPartitionsForWorker(workerIndex, activeWorkers)
-	expectedSet := make(map[int]struct{}, len(expectedPartitions))
-	for _, p := range expectedPartitions {
-		expectedSet[p] = struct{}{}
-	}
-
-	currentPartitions := m.GetAssignedPartitions()
-	var partitionsToRelease []int
-	for _, p := range currentPartitions {
-		if _, keep := expectedSet[p]; !keep {
-			partitionsToRelease = append(partitionsToRelease, p)
-		}
-	}
-
-	// Step 1: Stop local streams and flush checkpoints BEFORE deleting MongoDB ownership locks.
-	if len(partitionsToRelease) > 0 {
-		if beforeRelease := m.getBeforeReleaseCallback(); beforeRelease != nil {
-			beforeRelease(partitionsToRelease)
+	lastPrune := time.Time{}
+	for {
+		if time.Since(lastPrune) >= barrierPruneEvery {
+			_ = m.pruneDeadWorkers(ctx)
+			lastPrune = time.Now()
 		}
 
-		logger.Log.Debug("Releasing surrendered partitions from MongoDB - partitionsToRelease: %v", partitionsToRelease)
-		for _, partitionID := range partitionsToRelease {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if relErr := m.releasePartition(ctx, partitionID); relErr != nil {
-				logger.Log.Error("Failed to release partition from MongoDB - partition %d, error: %v", partitionID, relErr)
-			}
-		}
-
-		remaining := make([]int, 0, len(currentPartitions))
-		for _, p := range currentPartitions {
-			if _, keep := expectedSet[p]; keep {
-				remaining = append(remaining, p)
-			}
-		}
-		m.mu.Lock()
-		m.assignedPartitions = remaining
-		m.mu.Unlock()
-	}
-
-	// Step 2: Acquire all expected partitions. Abort without clobbering state if ctx is canceled/expired.
-	acquiredPartitions := make([]int, 0, len(expectedPartitions))
-	for _, partitionID := range expectedPartitions {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if acqErr := m.tryAcquireOrTakeoverPartitionWithRetry(ctx, partitionID); acqErr != nil {
+		members, listErr := m.listActiveMembers(ctx)
+		if listErr != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, false, ctx.Err()
 			}
-			logger.Log.Debug("Failed to acquire partition %d during resync: %v", partitionID, acqErr)
-			continue
+			logger.Log.Warn("Failed to poll release barrier for epoch %d: %v", target.Epoch, listErr)
+		} else {
+			observed := buildTopology(m.workerID, members)
+			if !observed.IsValid() || observed.Epoch != target.Epoch {
+				return false, true, nil
+			}
+			if allMembersReleased(members, target.Epoch) {
+				if waitDone, waitErr := m.waitDepartureDelayIfNeeded(ctx); waitErr != nil {
+					return false, false, waitErr
+				} else if waitDone {
+					return true, false, nil
+				}
+			}
 		}
-		acquiredPartitions = append(acquiredPartitions, partitionID)
+
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-ticker.C:
+		}
 	}
-
-	m.mu.Lock()
-	m.assignedPartitions = slices.Clone(acquiredPartitions)
-	m.mu.Unlock()
-
-	if err := m.updateWorkerPartitions(ctx, acquiredPartitions); err != nil {
-		logger.Log.Error("Failed to update worker partitions after resync: %v", err)
-	}
-
-	// Step 3: Notify stream layer to start newly acquired partitions.
-	if callback := m.getPartitionsChangedCallback(); callback != nil {
-		callback(acquiredPartitions)
-	}
-
-	return nil
 }
 
-func (m *manager) VerifyPartitionOwnership(ctx context.Context, partitionID int) bool {
-	if m.partitionsCol == nil {
+func allMembersReleased(members []MemberInfo, epoch uint64) bool {
+	if len(members) == 0 {
 		return false
 	}
-	var assignment Assignment
-	if err := m.partitionsCol.FindOne(ctx, bson.M{fieldID: partitionID}).Decode(&assignment); err != nil {
-		logger.Log.Debug("Partition assignment not found - partitionId: %d, error: %v", partitionID, err)
-		return false
+	for _, member := range members {
+		if member.ReleasedEpoch != epoch {
+			return false
+		}
 	}
-	owned := assignment.WorkerID == m.workerID
-	if !owned {
-		logger.Log.Debug("Partition owned by different worker - partitionId: %d, owner: %s, current: %s",
-			partitionID, assignment.WorkerID, m.workerID)
-	}
-	return owned
+	return true
 }
 
-func (m *manager) GetAssignedPartitions() []int {
+func (m *manager) waitDepartureDelayIfNeeded(ctx context.Context) (bool, error) {
+	if m.config.RebalanceDelay <= 0 {
+		return true, nil
+	}
+	m.mu.RLock()
+	depAt := m.departureAt
+	m.mu.RUnlock()
+	if depAt.IsZero() {
+		return true, nil
+	}
+	remaining := m.config.RebalanceDelay - time.Since(depAt)
+	if remaining <= 0 {
+		return true, nil
+	}
+
+	timer := time.NewTimer(min(remaining, barrierPollInterval))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		return false, nil
+	}
+}
+
+func (m *manager) GetTopology() Topology {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return slices.Clone(m.assignedPartitions)
+	out := m.currentTopo
+	out.MemberIDs = slices.Clone(m.currentTopo.MemberIDs)
+	return out
 }
 
-func (m *manager) SetBeforeReleaseCallback(callback func(partitionsToRelease []int)) {
+func (m *manager) SetTopologyChangedCallback(callback func(topo Topology)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.onBeforeRelease = callback
+	m.onTopologyChanged = callback
 }
 
-func (m *manager) getBeforeReleaseCallback() func(partitionsToRelease []int) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.onBeforeRelease
-}
-
-func (m *manager) SetPartitionsChangedCallback(callback func(newPartitions []int)) {
+func (m *manager) SetFenceCallback(callback func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.onPartitionsChanged = callback
-}
-
-func (m *manager) getPartitionsChangedCallback() func(newPartitions []int) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.onPartitionsChanged
+	m.onFence = callback
 }
 
 func (m *manager) SetHealthCallback(callback func(healthy bool)) {
@@ -1128,46 +722,6 @@ func (m *manager) notifyHealth(healthy bool) {
 	}
 }
 
-func (m *manager) setLastKnownWorkerCount(count int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.lastKnownWorkerCount = count
-}
-
-func (m *manager) getLastKnownWorkerCount() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.lastKnownWorkerCount
-}
-
-func (m *manager) ReleasePartitions(ctx context.Context) error {
-	if m.partitionsCol == nil {
-		return nil
-	}
-
-	partitions := m.GetAssignedPartitions()
-	logger.Log.Debug("Releasing all partitions - localCount: %d, partitions: %v", len(partitions), partitions)
-
-	filter := bson.M{fieldWorkerID: m.workerID}
-	result, err := m.partitionsCol.DeleteMany(ctx, filter)
-	if err != nil {
-		return err
-	}
-
-	m.mu.Lock()
-	m.assignedPartitions = nil
-	m.mu.Unlock()
-
-	if result != nil {
-		logger.Log.Debug("Released %d partitions from MongoDB", result.DeletedCount())
-	}
-
-	if m.workersCol == nil {
-		return nil
-	}
-	return m.updateWorkerPartitions(ctx, []int{})
-}
-
 func (m *manager) getServerTime(ctx context.Context) (time.Time, error) {
 	db := m.client.Database(m.database)
 
@@ -1179,11 +733,9 @@ func (m *manager) getServerTime(ctx context.Context) (time.Time, error) {
 	if err := db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}, primaryOpts).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
 		return resp.LocalTime, nil
 	}
-
 	if err := db.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}, primaryOpts).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
 		return resp.LocalTime, nil
 	}
-
 	return time.Time{}, errors.New("server did not return localTime in hello/isMaster response")
 }
 
@@ -1209,65 +761,40 @@ func (m *manager) Stop(ctx context.Context) error {
 		hbCancel()
 	}
 
-	if !wasRunning {
-		return nil
-	}
+	if wasRunning {
+		done := make(chan struct{})
+		go func() {
+			m.monitorWG.Wait()
+			m.heartbeatWG.Wait()
+			close(done)
+		}()
 
-	done := make(chan struct{})
-	go func() {
-		m.monitorWG.Wait()
-		m.heartbeatWG.Wait()
-		close(done)
-	}()
-
-	waitTimer := time.NewTimer(15 * time.Second)
-	select {
-	case <-done:
-		waitTimer.Stop()
-		logger.Log.Debug("Heartbeat and monitor loops stopped gracefully")
-	case <-waitTimer.C:
-		logger.Log.Warn("Timeout waiting for background loops to stop")
-	case <-ctx.Done():
-		waitTimer.Stop()
-		logger.Log.Warn("Context cancelled while waiting for background loops to stop")
-	}
-
-	const (
-		maxRetries = 3
-		retryDelay = 2 * time.Second
-	)
-	var releaseErr error
-
-retryLoop:
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		releaseErr = m.ReleasePartitions(ctx)
-		if releaseErr == nil {
-			logger.Log.Debug("Successfully released all partitions on attempt %d", attempt)
-			break
-		}
-
-		if attempt < maxRetries {
-			logger.Log.Warn("Failed to release partitions (attempt %d/%d), retrying in %v: %v",
-				attempt, maxRetries, retryDelay, releaseErr)
-			timer := time.NewTimer(retryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				logger.Log.Error("Context cancelled during partition release retry")
-				break retryLoop
-			case <-timer.C:
-			}
-		} else {
-			logger.Log.Error("Failed to release partitions after %d attempts: %v", maxRetries, releaseErr)
+		waitTimer := time.NewTimer(15 * time.Second)
+		select {
+		case <-done:
+			waitTimer.Stop()
+		case <-waitTimer.C:
+			logger.Log.Warn("Timeout waiting for membership loops to stop")
+		case <-ctx.Done():
+			waitTimer.Stop()
+			logger.Log.Warn("Context cancelled while waiting for membership loops to stop")
 		}
 	}
 
 	if m.workersCol != nil {
-		if _, err := m.workersCol.DeleteOne(ctx, bson.M{fieldID: m.workerID}); err != nil {
-			logger.Log.Error("Failed to unregister worker: %v", err)
+		b := backoff.New(backoff.FastConfig)
+		for {
+			_, err := m.workersCol.DeleteOne(ctx, bson.M{fieldID: m.workerID})
+			if err == nil {
+				break
+			}
+			if sleepErr := b.Sleep(ctx); sleepErr != nil {
+				logger.Log.Error("Failed to unregister worker %s: %v", m.workerID, err)
+				return err
+			}
 		}
 	}
 
-	logger.Log.Info("Partition manager stopped")
-	return releaseErr
+	logger.Log.Info("Membership manager stopped - workerId: %s", m.workerID)
+	return nil
 }

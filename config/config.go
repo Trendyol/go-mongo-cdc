@@ -28,14 +28,13 @@ const (
 	ReadPreferenceSecondaryPreferred = "secondaryPreferred"
 	ReadPreferenceNearest            = "nearest"
 
-	BootstrapStrategyRange = "range"
-	BootstrapStrategyHash  = "hash"
-
 	FullDocumentDefault       = "default"
 	FullDocumentUpdateLookup  = "updateLookup"
 	FullDocumentWhenAvailable = "whenAvailable"
 	FullDocumentRequired      = "required"
 
+	DefaultBootstrapChunks          = 16
+	DefaultBootstrapMaxConcurrency  = 4
 	DefaultChangeStreamMaxAwaitTime = 5 * time.Second
 
 	maxConfigFileBytes = 10 << 20 // 10 MiB
@@ -112,8 +111,8 @@ type CheckpointConfig struct {
 }
 
 type BootstrapConfig struct {
-	Strategy       string        `json:"strategy" yaml:"strategy"`
 	BatchDelay     time.Duration `json:"batchDelay" yaml:"batchDelay"`
+	Chunks         int           `json:"chunks" yaml:"chunks"`
 	MaxConcurrency int           `json:"maxConcurrency" yaml:"maxConcurrency"`
 	SampleSize     int           `json:"sampleSize" yaml:"sampleSize"`
 }
@@ -125,13 +124,12 @@ type ChangeStreamConfig struct {
 
 type PartitionConfig struct {
 	WorkersCollection      string        `json:"workersCollection" yaml:"workersCollection"`
-	PartitionsCollection   string        `json:"partitionsCollection" yaml:"partitionsCollection"`
 	ConsumerGroup          string        `json:"consumerGroup" yaml:"consumerGroup"`
 	HeartbeatInterval      time.Duration `json:"heartbeatInterval" yaml:"heartbeatInterval"`
 	WorkerTimeout          time.Duration `json:"workerTimeout" yaml:"workerTimeout"`
 	RebalanceCheckInterval time.Duration `json:"rebalanceCheckInterval" yaml:"rebalanceCheckInterval"`
+	RebalanceDelay         time.Duration `json:"rebalanceDelay" yaml:"rebalanceDelay"`
 	StartupDelay           time.Duration `json:"startupDelay" yaml:"startupDelay"`
-	TotalPartition         int           `json:"totalPartition" yaml:"totalPartition"`
 }
 
 func (c *Config) SetDefault() {
@@ -224,10 +222,11 @@ func (c *Config) setDefaultCheckpoint() {
 }
 
 func (c *Config) setDefaultBootstrap() {
-	if strings.TrimSpace(c.Bootstrap.Strategy) == "" {
-		c.Bootstrap.Strategy = BootstrapStrategyRange
-	} else {
-		c.Bootstrap.Strategy = strings.ToLower(strings.TrimSpace(c.Bootstrap.Strategy))
+	if c.Bootstrap.Chunks == 0 {
+		c.Bootstrap.Chunks = DefaultBootstrapChunks
+	}
+	if c.Bootstrap.MaxConcurrency == 0 {
+		c.Bootstrap.MaxConcurrency = DefaultBootstrapMaxConcurrency
 	}
 }
 
@@ -252,14 +251,8 @@ func (c *Config) setDefaultPartition() {
 	if strings.TrimSpace(c.Partition.WorkersCollection) == "" {
 		c.Partition.WorkersCollection = "workers"
 	}
-	if strings.TrimSpace(c.Partition.PartitionsCollection) == "" {
-		c.Partition.PartitionsCollection = "partition_assignments"
-	}
 	if c.Partition.RebalanceCheckInterval == 0 {
-		c.Partition.RebalanceCheckInterval = 10 * time.Second
-	}
-	if c.Partition.TotalPartition == 0 {
-		c.Partition.TotalPartition = 15
+		c.Partition.RebalanceCheckInterval = 2 * time.Second
 	}
 }
 
@@ -463,16 +456,14 @@ func (cc *CheckpointConfig) Validate() error {
 }
 
 func (bc *BootstrapConfig) Validate() error {
-	switch strings.ToLower(strings.TrimSpace(bc.Strategy)) {
-	case BootstrapStrategyRange, BootstrapStrategyHash:
-	default:
-		return fmt.Errorf("invalid bootstrap strategy %q (must be %q or %q)", bc.Strategy, BootstrapStrategyRange, BootstrapStrategyHash)
+	if bc.Chunks <= 0 {
+		return fmt.Errorf("chunks must be positive, got %d", bc.Chunks)
 	}
 	if bc.BatchDelay < 0 {
 		return fmt.Errorf("batchDelay cannot be negative, got %v", bc.BatchDelay)
 	}
-	if bc.MaxConcurrency < 0 {
-		return fmt.Errorf("maxConcurrency cannot be negative, got %d", bc.MaxConcurrency)
+	if bc.MaxConcurrency <= 0 {
+		return fmt.Errorf("maxConcurrency must be positive, got %d", bc.MaxConcurrency)
 	}
 	if bc.SampleSize < 0 {
 		return fmt.Errorf("sampleSize cannot be negative, got %d", bc.SampleSize)
@@ -504,14 +495,8 @@ func (p *PartitionConfig) Validate() error {
 				"(e.g., 'elasticsearch', 'kafka', 'myapp')",
 		)
 	}
-	if p.TotalPartition <= 0 {
-		return fmt.Errorf("totalPartition must be positive, got %d", p.TotalPartition)
-	}
 	if isEmpty(p.WorkersCollection) {
 		return errors.New("workersCollection is required")
-	}
-	if isEmpty(p.PartitionsCollection) {
-		return errors.New("partitionsCollection is required")
 	}
 	if p.HeartbeatInterval <= 0 {
 		return fmt.Errorf("heartbeatInterval must be positive, got %v", p.HeartbeatInterval)
@@ -521,6 +506,9 @@ func (p *PartitionConfig) Validate() error {
 	}
 	if p.RebalanceCheckInterval <= 0 {
 		return fmt.Errorf("rebalanceCheckInterval must be positive, got %v", p.RebalanceCheckInterval)
+	}
+	if p.RebalanceDelay < 0 {
+		return fmt.Errorf("rebalanceDelay cannot be negative, got %v", p.RebalanceDelay)
 	}
 	if p.StartupDelay < 0 {
 		return fmt.Errorf("startupDelay cannot be negative, got %v", p.StartupDelay)
@@ -664,6 +652,7 @@ var durationConfigKeys = map[string]struct{}{
 	"heartbeatInterval":       {},
 	"workerTimeout":           {},
 	"rebalanceCheckInterval":  {},
+	"rebalanceDelay":          {},
 	"startupDelay":            {},
 	"batchDelay":              {},
 	"maxAwaitTime":            {},

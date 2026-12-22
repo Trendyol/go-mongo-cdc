@@ -78,8 +78,7 @@ func run() error {
 			ConsumerGroup:          "example-grafana",
 			HeartbeatInterval:      10 * time.Second,
 			WorkerTimeout:          90 * time.Second,
-			RebalanceCheckInterval: 10 * time.Second,
-			TotalPartition:         10,
+			RebalanceCheckInterval: 2 * time.Second,
 		},
 		Logger: config.LoggerConfig{LogLevel: "debug"},
 	}

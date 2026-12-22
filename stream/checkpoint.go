@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Trendyol/go-mongo-cdc/checkpoint"
 	"github.com/Trendyol/go-mongo-cdc/config"
 	"github.com/Trendyol/go-mongo-cdc/logger"
 	"github.com/Trendyol/go-mongo-cdc/mongo/connection"
@@ -20,7 +21,6 @@ func (ps *partitionStream) createChangeStreamAck(
 	event message.ChangeEvent,
 	resumeToken []byte,
 ) func() {
-	// Clone the driver's resumeToken once; it is treated as immutable by worker state and checkpoints.
 	tokenCopy := bytes.Clone(resumeToken)
 	clusterTime := event.ClusterTime
 	var acked atomic.Bool
@@ -29,7 +29,7 @@ func (ps *partitionStream) createChangeStreamAck(
 		if !acked.CompareAndSwap(false, true) {
 			return
 		}
-		if len(tokenCopy) == 0 {
+		if len(tokenCopy) == 0 && clusterTime == (bson.Timestamp{}) {
 			return
 		}
 
@@ -37,8 +37,11 @@ func (ps *partitionStream) createChangeStreamAck(
 		if seq >= worker.lastAckedSeq {
 			worker.lastAckedSeq = seq
 			worker.lastAckedToken = tokenCopy
-			worker.lastClusterTime = clusterTime
-			worker.hasLastClusterTime = true
+			if clusterTime != (bson.Timestamp{}) &&
+				(!worker.hasLastClusterTime || checkpoint.CompareTimestamp(clusterTime, worker.lastClusterTime) > 0) {
+				worker.lastClusterTime = clusterTime
+				worker.hasLastClusterTime = true
+			}
 		}
 		worker.ackedEventCount++
 		ackedCount := worker.ackedEventCount
@@ -48,8 +51,11 @@ func (ps *partitionStream) createChangeStreamAck(
 		if seq >= worker.pendingCommitSeq {
 			worker.pendingCommitSeq = seq
 			worker.pendingCommitToken = tokenCopy
-			worker.pendingCommitClusterTime = clusterTime
-			worker.hasPendingCommitClusterTime = true
+			if clusterTime != (bson.Timestamp{}) &&
+				(!worker.hasPendingCommitClusterTime || checkpoint.CompareTimestamp(clusterTime, worker.pendingCommitClusterTime) > 0) {
+				worker.pendingCommitClusterTime = clusterTime
+				worker.hasPendingCommitClusterTime = true
+			}
 		}
 		worker.commitMutex.Unlock()
 
@@ -65,7 +71,7 @@ func (ps *partitionStream) createChangeStreamAck(
 	}
 }
 
-// commitWorkerChangeStream snapshots and persists the latest pending resume token for worker.
+// commitWorkerChangeStream snapshots and persists the latest pending slot checkpoint for worker.
 // Saves are serialized per worker via saveMutex, and pending fields are cleared only if no newer
 // Ack overwrote them while the write was in flight.
 func (ps *partitionStream) commitWorkerChangeStream(worker *streamWorker) {
@@ -91,19 +97,35 @@ func (ps *partitionStream) commitWorkerChangeStream(worker *streamWorker) {
 
 	saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
 	saveStart := time.Now()
-	err := ps.checkpointManager.SaveResumeToken(saveCtx, worker.partitionID, token, clusterTimePtr)
+	err := ps.checkpointManager.SaveSlotCheckpoint(
+		saveCtx,
+		worker.topology.Epoch,
+		worker.partitionID,
+		worker.totalPartitions,
+		token,
+		clusterTimePtr,
+	)
 	cancel()
 
 	ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
 
 	if err != nil {
-		logger.Log.Error("Failed to save change stream checkpoint - partitionId: %d, error: %v", worker.partitionID, err)
+		logger.Log.Error("Failed to save change stream checkpoint - slot: %d, error: %v", worker.partitionID, err)
 		ps.metric.IncCheckpointSaveErrorTotal()
 		return
 	}
 
 	ps.metric.IncCheckpointSaveTotal()
 	ps.metric.SetLastCheckpointTime(time.Now())
+
+	if hasClusterTime {
+		worker.tokenMutex.Lock()
+		if !worker.hasLastCommittedClusterTime || checkpoint.CompareTimestamp(clusterTime, worker.lastCommittedClusterTime) > 0 {
+			worker.lastCommittedClusterTime = clusterTime
+			worker.hasLastCommittedClusterTime = true
+		}
+		worker.tokenMutex.Unlock()
+	}
 
 	worker.commitMutex.Lock()
 	if worker.pendingCommitSeq == commitSeq &&
@@ -122,121 +144,6 @@ func (ps *partitionStream) saveLatestResumeTokenOnInterruption(worker *streamWor
 	ps.commitWorkerChangeStream(worker)
 }
 
-func (ps *partitionStream) createBootstrapAck(
-	worker *streamWorker,
-	seq uint64,
-	event message.ChangeEvent,
-	state *bootstrapProcessState,
-) func() {
-	docID := event.DocumentKey.ID
-	var acked atomic.Bool
-
-	return func() {
-		if !acked.CompareAndSwap(false, true) {
-			return
-		}
-		ps.metric.IncBootstrapDocumentTotal()
-
-		state.pendingCheckpointMutex.Lock()
-		if seq >= state.pendingCheckpointSeq {
-			state.pendingCheckpointSeq = seq
-			state.pendingCheckpointID = docID
-		}
-		state.pendingCheckpointCount++
-		state.totalProcessedCount++
-		pendingCount := state.pendingCheckpointCount
-		state.pendingCheckpointMutex.Unlock()
-
-		worker.pendingBootstrapMutex.Lock()
-		if seq >= worker.lastBootstrapAckedSeq {
-			worker.lastBootstrapAckedSeq = seq
-			worker.pendingBootstrapCheckpointID = docID
-		}
-		worker.pendingBootstrapCheckpointCount++
-		worker.pendingBootstrapMutex.Unlock()
-
-		if ps.cfg.Checkpoint.Type != config.CheckpointTypeAuto || pendingCount < ps.cfg.Checkpoint.BootstrapSaveCount {
-			return
-		}
-
-		ps.flushBootstrapStateCheckpoint(worker, state)
-	}
-}
-
-func (ps *partitionStream) flushBootstrapStateCheckpoint(worker *streamWorker, state *bootstrapProcessState) {
-	worker.saveMutex.Lock()
-	defer worker.saveMutex.Unlock()
-
-	state.pendingCheckpointMutex.Lock()
-	if state.bootstrapCompleted || state.pendingCheckpointID == nil {
-		state.pendingCheckpointMutex.Unlock()
-		return
-	}
-	checkpointID := state.pendingCheckpointID
-	checkpointSeq := state.pendingCheckpointSeq
-	state.pendingCheckpointMutex.Unlock()
-
-	saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	saveStart := time.Now()
-	err := ps.checkpointManager.SaveBootstrapProgress(saveCtx, worker.partitionID, checkpointID)
-	cancel()
-
-	ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
-
-	if err != nil {
-		logger.Log.Error("Failed to save bootstrap checkpoint - partitionId: %d, error: %v", worker.partitionID, err)
-		ps.metric.IncCheckpointSaveErrorTotal()
-		return
-	}
-
-	ps.metric.IncCheckpointSaveTotal()
-	ps.metric.SetLastCheckpointTime(time.Now())
-
-	state.pendingCheckpointMutex.Lock()
-	if state.pendingCheckpointSeq == checkpointSeq {
-		state.pendingCheckpointID = nil
-		state.pendingCheckpointCount = 0
-	}
-	state.pendingCheckpointMutex.Unlock()
-
-	worker.pendingBootstrapMutex.Lock()
-	if worker.lastBootstrapAckedSeq == checkpointSeq {
-		worker.pendingBootstrapCheckpointID = nil
-		worker.pendingBootstrapCheckpointCount = 0
-	}
-	worker.pendingBootstrapMutex.Unlock()
-}
-
-func (ps *partitionStream) saveFinalBootstrapProgressOnInterruption(worker *streamWorker, state *bootstrapProcessState) {
-	logger.Log.Debug("Waiting for in-flight bootstrap events before saving final progress - partitionId: %d", worker.partitionID)
-	worker.inFlightEvents.Wait()
-
-	state.pendingCheckpointMutex.Lock()
-	completed := state.bootstrapCompleted
-	state.pendingCheckpointMutex.Unlock()
-	if completed {
-		return
-	}
-
-	ps.flushBootstrapStateCheckpoint(worker, state)
-}
-
-func (ps *partitionStream) startPeriodicBootstrapCommit(
-	ctx context.Context,
-	worker *streamWorker,
-	state *bootstrapProcessState,
-	ticker *time.Ticker,
-) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			ps.flushBootstrapStateCheckpoint(worker, state)
-		}
-	}
-}
-
 func (ps *partitionStream) startPeriodicCommit(ctx context.Context, worker *streamWorker, ticker *time.Ticker) {
 	for {
 		select {
@@ -248,9 +155,75 @@ func (ps *partitionStream) startPeriodicCommit(ctx context.Context, worker *stre
 	}
 }
 
-// maybeAdvanceIdleHighwatermark runs strictly on the single consumeChangeStreamEvents goroutine
-// during idle TryNext batches (so changeStream.ResumeToken() is never called concurrently with Next/TryNext).
-// It advances only in auto mode when all delivered events have been acknowledged.
+// advanceIdleProbeWatermark uses a two-iteration empty-TryNext probe against lastWrite.majorityOpTime
+// so idle streams keep their safe handoff clusterTime fresh without ever skipping an unread event.
+func (ps *partitionStream) advanceIdleProbeWatermark(
+	worker *streamWorker,
+	pendingProbe *bson.Timestamp,
+	lastCheck *time.Time,
+	interval time.Duration,
+) {
+	if ps.cfg.Checkpoint.Type != config.CheckpointTypeAuto {
+		return
+	}
+
+	worker.tokenMutex.RLock()
+	allAcked := worker.nextEventSeq == worker.lastAckedSeq
+	worker.tokenMutex.RUnlock()
+	if !allAcked {
+		*pendingProbe = bson.Timestamp{}
+		return
+	}
+
+	if *pendingProbe != (bson.Timestamp{}) {
+		probe := *pendingProbe
+		*pendingProbe = bson.Timestamp{}
+		*lastCheck = time.Now()
+		ps.recordIdleClusterTimeAdvance(worker, probe)
+		return
+	}
+
+	if time.Since(*lastCheck) < interval {
+		return
+	}
+	probeTS, err := ps.fetchMajorityOperationTime(worker.ctx)
+	if err != nil || probeTS == nil || *probeTS == (bson.Timestamp{}) {
+		*lastCheck = time.Now()
+		return
+	}
+	*pendingProbe = *probeTS
+}
+
+func (ps *partitionStream) recordIdleClusterTimeAdvance(worker *streamWorker, ts bson.Timestamp) {
+	worker.tokenMutex.Lock()
+	if worker.nextEventSeq != worker.lastAckedSeq {
+		worker.tokenMutex.Unlock()
+		return
+	}
+	if worker.hasLastClusterTime && checkpoint.CompareTimestamp(ts, worker.lastClusterTime) <= 0 {
+		worker.tokenMutex.Unlock()
+		return
+	}
+	worker.lastClusterTime = ts
+	worker.hasLastClusterTime = true
+	ackedSeq := worker.lastAckedSeq
+	token := bytes.Clone(worker.lastAckedToken)
+	worker.tokenMutex.Unlock()
+
+	worker.commitMutex.Lock()
+	if ackedSeq >= worker.pendingCommitSeq {
+		worker.pendingCommitSeq = ackedSeq
+		if len(token) > 0 && len(worker.pendingCommitToken) == 0 {
+			worker.pendingCommitToken = token
+		}
+		if !worker.hasPendingCommitClusterTime || checkpoint.CompareTimestamp(ts, worker.pendingCommitClusterTime) > 0 {
+			worker.pendingCommitClusterTime = ts
+			worker.hasPendingCommitClusterTime = true
+		}
+	}
+	worker.commitMutex.Unlock()
+}
+
 func (ps *partitionStream) maybeAdvanceIdleHighwatermark(
 	worker *streamWorker,
 	changeStream connection.ChangeStream,
@@ -273,10 +246,10 @@ func (ps *partitionStream) maybeAdvanceIdleHighwatermark(
 		return
 	}
 
-	logger.Log.Debug("Stream is idle, updating highwatermark - partitionId: %d, idleDuration: %v",
+	logger.Log.Debug("Stream is idle, updating highwatermark - slot: %d, idleDuration: %v",
 		worker.partitionID, idleDuration)
 	if err := ps.updateResumeTokenToHighwatermark(worker, changeStream); err != nil {
-		logger.Log.Warn("Failed to update highwatermark - partitionId: %d, error: %v", worker.partitionID, err)
+		logger.Log.Warn("Failed to update highwatermark - slot: %d, error: %v", worker.partitionID, err)
 	}
 }
 
@@ -301,44 +274,37 @@ func (ps *partitionStream) updateResumeTokenToHighwatermark(
 	worker.tokenMutex.RUnlock()
 
 	highwatermarkToken := changeStream.ResumeToken()
+	opTime, err := ps.fetchMajorityOperationTimeWithRetry(worker.ctx, 3)
+	if err != nil {
+		return fmt.Errorf("could not fetch server operation time: %w", err)
+	}
 
-	if len(highwatermarkToken) == 0 || bytes.Equal(lastToken, highwatermarkToken) {
-		opTime, err := ps.fetchCurrentDbOperationTimeWithRetry(worker.ctx, 3)
-		if err != nil {
-			return fmt.Errorf("fallback failed: could not fetch server operation time: %w", err)
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-		saveStart := time.Now()
-		saveErr := ps.checkpointManager.SaveResumeToken(ctx, worker.partitionID, nil, opTime)
-		cancel()
-
-		ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
-		if saveErr != nil {
-			ps.metric.IncCheckpointSaveErrorTotal()
-			return fmt.Errorf("fallback failed: failed to save highwatermark checkpoint with opTime: %w", saveErr)
-		}
-
-		ps.metric.IncCheckpointSaveTotal()
-		ps.metric.SetLastCheckpointTime(time.Now())
-		ps.recordHighwatermarkState(worker, nil, opTime, ackedSeq)
-		return nil
+	var saveToken []byte
+	if len(highwatermarkToken) > 0 && !bytes.Equal(lastToken, highwatermarkToken) {
+		saveToken = highwatermarkToken
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
 	saveStart := time.Now()
-	saveErr := ps.checkpointManager.SaveResumeToken(ctx, worker.partitionID, highwatermarkToken, nil)
+	saveErr := ps.checkpointManager.SaveSlotCheckpoint(
+		ctx,
+		worker.topology.Epoch,
+		worker.partitionID,
+		worker.totalPartitions,
+		saveToken,
+		opTime,
+	)
 	cancel()
 
 	ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
 	if saveErr != nil {
 		ps.metric.IncCheckpointSaveErrorTotal()
-		return fmt.Errorf("failed to save highwatermark checkpoint with new token: %w", saveErr)
+		return fmt.Errorf("failed to save highwatermark checkpoint: %w", saveErr)
 	}
 
 	ps.metric.IncCheckpointSaveTotal()
 	ps.metric.SetLastCheckpointTime(time.Now())
-	ps.recordHighwatermarkState(worker, bytes.Clone(highwatermarkToken), nil, ackedSeq)
+	ps.recordHighwatermarkState(worker, bytes.Clone(saveToken), opTime, ackedSeq)
 	return nil
 }
 
@@ -350,12 +316,15 @@ func (ps *partitionStream) recordHighwatermarkState(
 ) {
 	worker.tokenMutex.Lock()
 	worker.lastAckedToken = token
-	if opTime != nil {
-		worker.lastClusterTime = *opTime
-		worker.hasLastClusterTime = true
-	} else {
-		worker.lastClusterTime = bson.Timestamp{}
-		worker.hasLastClusterTime = false
+	if opTime != nil && *opTime != (bson.Timestamp{}) {
+		if !worker.hasLastClusterTime || checkpoint.CompareTimestamp(*opTime, worker.lastClusterTime) > 0 {
+			worker.lastClusterTime = *opTime
+			worker.hasLastClusterTime = true
+		}
+		if !worker.hasLastCommittedClusterTime || checkpoint.CompareTimestamp(*opTime, worker.lastCommittedClusterTime) > 0 {
+			worker.lastCommittedClusterTime = *opTime
+			worker.hasLastCommittedClusterTime = true
+		}
 	}
 	worker.lastEventTime = time.Now()
 	worker.tokenMutex.Unlock()
@@ -369,66 +338,65 @@ func (ps *partitionStream) recordHighwatermarkState(
 	worker.commitMutex.Unlock()
 }
 
-func (ps *partitionStream) Commit() {
-	ps.streamsMutex.RLock()
-	workers := make([]*streamWorker, 0, len(ps.activeStreams))
-	for _, w := range ps.activeStreams {
-		workers = append(workers, w)
-	}
-	ps.streamsMutex.RUnlock()
+func (ps *partitionStream) createBootstrapChunkAck(
+	chunkWorker *bootstrapChunkWorker,
+	seq uint64,
+	event message.ChangeEvent,
+) func() {
+	docID := event.DocumentKey.ID
+	var acked atomic.Bool
 
-	for _, worker := range workers {
-		ps.commitWorkerChangeStream(worker)
+	return func() {
+		if !acked.CompareAndSwap(false, true) {
+			return
+		}
+		ps.metric.IncBootstrapDocumentTotal()
+
+		chunkWorker.stateMutex.Lock()
+		if seq >= chunkWorker.pendingCheckpointSeq {
+			chunkWorker.pendingCheckpointSeq = seq
+			chunkWorker.pendingCheckpointID = docID
+		}
+		chunkWorker.pendingCheckpointCount++
+		chunkWorker.totalProcessedCount++
+		pendingCount := chunkWorker.pendingCheckpointCount
+		chunkWorker.stateMutex.Unlock()
+
+		if ps.cfg.Checkpoint.Type != config.CheckpointTypeAuto || pendingCount < ps.cfg.Checkpoint.BootstrapSaveCount {
+			return
+		}
+
+		ps.flushBootstrapChunkCheckpoint(chunkWorker)
 	}
 }
 
-func (ps *partitionStream) CommitBootstrap(partitionID int) {
-	ps.streamsMutex.RLock()
-	worker, exists := ps.activeStreams[partitionID]
-	ps.streamsMutex.RUnlock()
+func (ps *partitionStream) flushBootstrapChunkCheckpoint(chunkWorker *bootstrapChunkWorker) {
+	chunkWorker.saveMutex.Lock()
+	defer chunkWorker.saveMutex.Unlock()
 
-	if !exists {
-		logger.Log.Warn("Cannot commit bootstrap - partition not found: %d", partitionID)
+	chunkWorker.stateMutex.Lock()
+	if chunkWorker.completed || chunkWorker.pendingCheckpointID == nil {
+		chunkWorker.stateMutex.Unlock()
 		return
 	}
-
-	bootstrapState := ps.getBootstrapState(worker)
-	if bootstrapState == nil {
-		return
-	}
-	ps.flushBootstrapStateCheckpoint(worker, bootstrapState)
-}
-
-func (ps *partitionStream) getBootstrapState(worker *streamWorker) *bootstrapProcessState {
-	worker.bootstrapStateMutex.RLock()
-	defer worker.bootstrapStateMutex.RUnlock()
-	return worker.bootstrapState
-}
-
-func (ps *partitionStream) commitPendingBootstrapFromWorker(worker *streamWorker) {
-	worker.saveMutex.Lock()
-	defer worker.saveMutex.Unlock()
-
-	worker.pendingBootstrapMutex.Lock()
-	pendingID := worker.pendingBootstrapCheckpointID
-	pendingCount := worker.pendingBootstrapCheckpointCount
-	pendingSeq := worker.lastBootstrapAckedSeq
-	worker.pendingBootstrapMutex.Unlock()
-
-	if pendingID == nil || pendingCount == 0 {
-		return
-	}
+	checkpointID := chunkWorker.pendingCheckpointID
+	checkpointSeq := chunkWorker.pendingCheckpointSeq
+	chunkWorker.stateMutex.Unlock()
 
 	saveCtx, cancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
-	defer cancel()
-
 	saveStart := time.Now()
-	err := ps.checkpointManager.SaveBootstrapProgress(saveCtx, worker.partitionID, pendingID)
-	ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
+	err := ps.checkpointManager.SaveBootstrapChunkProgress(
+		saveCtx,
+		chunkWorker.generation,
+		chunkWorker.chunkID,
+		chunkWorker.leaseOwner,
+		checkpointID,
+	)
+	cancel()
 
+	ps.metric.SetCheckpointSaveLatency(time.Since(saveStart).Milliseconds())
 	if err != nil {
-		logger.Log.Error("Failed to commit bootstrap checkpoint on rebalance/shutdown - partitionId: %d, error: %v",
-			worker.partitionID, err)
+		logger.Log.Error("Failed to save bootstrap chunk checkpoint - chunkId: %d, error: %v", chunkWorker.chunkID, err)
 		ps.metric.IncCheckpointSaveErrorTotal()
 		return
 	}
@@ -436,10 +404,62 @@ func (ps *partitionStream) commitPendingBootstrapFromWorker(worker *streamWorker
 	ps.metric.IncCheckpointSaveTotal()
 	ps.metric.SetLastCheckpointTime(time.Now())
 
-	worker.pendingBootstrapMutex.Lock()
-	if worker.lastBootstrapAckedSeq == pendingSeq {
-		worker.pendingBootstrapCheckpointID = nil
-		worker.pendingBootstrapCheckpointCount = 0
+	chunkWorker.stateMutex.Lock()
+	if chunkWorker.pendingCheckpointSeq == checkpointSeq {
+		chunkWorker.pendingCheckpointID = nil
+		chunkWorker.pendingCheckpointCount = 0
 	}
-	worker.pendingBootstrapMutex.Unlock()
+	chunkWorker.stateMutex.Unlock()
+}
+
+func (ps *partitionStream) runPeriodicBootstrapChunkCommit(
+	ctx context.Context,
+	chunkWorker *bootstrapChunkWorker,
+	interval time.Duration,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ps.flushBootstrapChunkCheckpoint(chunkWorker)
+		}
+	}
+}
+
+func (ps *partitionStream) saveBootstrapChunkOnInterruption(chunkWorker *bootstrapChunkWorker) {
+	chunkWorker.inFlightEvents.Wait()
+
+	chunkWorker.stateMutex.Lock()
+	completed := chunkWorker.completed
+	chunkWorker.stateMutex.Unlock()
+	if completed {
+		return
+	}
+	ps.flushBootstrapChunkCheckpoint(chunkWorker)
+}
+
+func (ps *partitionStream) Commit() {
+	ps.workerMu.RLock()
+	worker := ps.activeWorker
+	ps.workerMu.RUnlock()
+
+	if worker != nil {
+		ps.commitWorkerChangeStream(worker)
+	}
+}
+
+func (ps *partitionStream) CommitBootstrap(partitionID int) {
+	ps.bootstrapChunksMu.RLock()
+	chunkWorker, exists := ps.activeBootstrapChunks[partitionID]
+	ps.bootstrapChunksMu.RUnlock()
+
+	if !exists {
+		logger.Log.Warn("Cannot commit bootstrap - chunk not active: %d", partitionID)
+		return
+	}
+	ps.flushBootstrapChunkCheckpoint(chunkWorker)
 }

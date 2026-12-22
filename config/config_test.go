@@ -45,11 +45,11 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 	if cfg.Checkpoint.Type != CheckpointTypeAuto {
 		t.Errorf("default Checkpoint.Type = %q, want %q", cfg.Checkpoint.Type, CheckpointTypeAuto)
 	}
-	if cfg.Partition.TotalPartition != 15 {
-		t.Errorf("default TotalPartition = %d, want 15", cfg.Partition.TotalPartition)
+	if cfg.Partition.RebalanceCheckInterval != 2*time.Second {
+		t.Errorf("default RebalanceCheckInterval = %v, want 2s", cfg.Partition.RebalanceCheckInterval)
 	}
-	if cfg.Partition.StartupDelay != 0 {
-		t.Errorf("default StartupDelay = %v, want 0", cfg.Partition.StartupDelay)
+	if cfg.Partition.StartupDelay != 0 || cfg.Partition.RebalanceDelay != 0 {
+		t.Errorf("default StartupDelay/RebalanceDelay = (%v, %v), want (0, 0)", cfg.Partition.StartupDelay, cfg.Partition.RebalanceDelay)
 	}
 	if cfg.MongoDB.Timeouts.PingTimeoutMS != 10000 {
 		t.Errorf("default PingTimeoutMS = %d, want 10000", cfg.MongoDB.Timeouts.PingTimeoutMS)
@@ -57,10 +57,8 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 	if cfg.MongoDB.Connection.ReadPreference != "" {
 		t.Errorf("default ReadPreference = %q, want empty (defer to URI/primary)", cfg.MongoDB.Connection.ReadPreference)
 	}
-	if cfg.Bootstrap.Strategy != BootstrapStrategyRange {
-		t.Errorf("default Bootstrap.Strategy = %q, want %q", cfg.Bootstrap.Strategy, BootstrapStrategyRange)
-	}
-	if cfg.Bootstrap.BatchDelay != 0 || cfg.Bootstrap.MaxConcurrency != 0 || cfg.Bootstrap.SampleSize != 0 {
+	if cfg.Bootstrap.Chunks != DefaultBootstrapChunks || cfg.Bootstrap.MaxConcurrency != DefaultBootstrapMaxConcurrency ||
+		cfg.Bootstrap.BatchDelay != 0 || cfg.Bootstrap.SampleSize != 0 {
 		t.Errorf("unexpected Bootstrap defaults: %+v", cfg.Bootstrap)
 	}
 	if cfg.ChangeStream.FullDocument != FullDocumentUpdateLookup {
@@ -70,10 +68,9 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 		t.Errorf("default ChangeStream.MaxAwaitTime = %v, want %v", cfg.ChangeStream.MaxAwaitTime, DefaultChangeStreamMaxAwaitTime)
 	}
 
-	// Case-insensitive normalization of ReadPreference, Bootstrap.Strategy, and ChangeStream.FullDocument.
+	// Case-insensitive normalization of ReadPreference and ChangeStream.FullDocument.
 	cfgNorm := validBaseConfig()
 	cfgNorm.MongoDB.Connection.ReadPreference = "  secondarypreferred "
-	cfgNorm.Bootstrap.Strategy = " HASH "
 	cfgNorm.ChangeStream.FullDocument = " WHENAVAILABLE "
 	cfgNorm.SetDefault()
 	if err := cfgNorm.Validate(); err != nil {
@@ -81,9 +78,6 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 	}
 	if cfgNorm.MongoDB.Connection.ReadPreference != ReadPreferenceSecondaryPreferred {
 		t.Errorf("ReadPreference = %q, want %q", cfgNorm.MongoDB.Connection.ReadPreference, ReadPreferenceSecondaryPreferred)
-	}
-	if cfgNorm.Bootstrap.Strategy != BootstrapStrategyHash {
-		t.Errorf("Bootstrap.Strategy = %q, want %q", cfgNorm.Bootstrap.Strategy, BootstrapStrategyHash)
 	}
 	if cfgNorm.ChangeStream.FullDocument != FullDocumentWhenAvailable {
 		t.Errorf("ChangeStream.FullDocument = %q, want %q", cfgNorm.ChangeStream.FullDocument, FullDocumentWhenAvailable)
@@ -194,14 +188,14 @@ func TestConfig_ValidateErrors(t *testing.T) {
 			substr: "consumerGroup is required",
 		},
 		{
-			name:   "non-positive totalPartition",
-			mutate: func(c *Config) { c.Partition.TotalPartition = 0 },
-			substr: "totalPartition",
-		},
-		{
 			name:   "workerTimeout <= heartbeatInterval",
 			mutate: func(c *Config) { c.Partition.WorkerTimeout = c.Partition.HeartbeatInterval },
 			substr: "workerTimeout",
+		},
+		{
+			name:   "negative rebalanceDelay",
+			mutate: func(c *Config) { c.Partition.RebalanceDelay = -time.Second },
+			substr: "rebalanceDelay",
 		},
 		{
 			name:   "negative startupDelay",
@@ -269,9 +263,9 @@ func TestConfig_ValidateErrors(t *testing.T) {
 			substr: "invalid readPreference",
 		},
 		{
-			name:   "invalid bootstrap strategy",
-			mutate: func(c *Config) { c.Bootstrap.Strategy = "random" },
-			substr: "invalid bootstrap strategy",
+			name:   "non-positive bootstrap chunks",
+			mutate: func(c *Config) { c.Bootstrap.Chunks = 0 },
+			substr: "chunks",
 		},
 		{
 			name:   "negative bootstrap batchDelay",
@@ -279,8 +273,8 @@ func TestConfig_ValidateErrors(t *testing.T) {
 			substr: "batchDelay",
 		},
 		{
-			name:   "negative bootstrap maxConcurrency",
-			mutate: func(c *Config) { c.Bootstrap.MaxConcurrency = -1 },
+			name:   "non-positive bootstrap maxConcurrency",
+			mutate: func(c *Config) { c.Bootstrap.MaxConcurrency = 0 },
 			substr: "maxConcurrency",
 		},
 		{
@@ -402,10 +396,10 @@ mongodb:
     pingTimeoutMS: 5000
 partition:
   consumerGroup: "orders-cg"
-  totalPartition: 8
+  rebalanceDelay: 500ms
   startupDelay: 2s
 bootstrap:
-  strategy: range
+  chunks: 8
   batchDelay: 50ms
   maxConcurrency: 2
   sampleSize: 512
@@ -432,7 +426,7 @@ gracefulShutdownTimeout: 15s
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("YAML config validation failed: %v", err)
 	}
-	if cfg.Partition.TotalPartition != 8 || cfg.Partition.StartupDelay != 2*time.Second {
+	if cfg.Partition.RebalanceDelay != 500*time.Millisecond || cfg.Partition.StartupDelay != 2*time.Second {
 		t.Errorf("unexpected partition config: %+v", cfg.Partition)
 	}
 	if cfg.Checkpoint.Type != CheckpointTypeManual || cfg.Checkpoint.TokenSaveInterval != 5*time.Second {
@@ -444,7 +438,7 @@ gracefulShutdownTimeout: 15s
 	if cfg.MongoDB.Connection.ReadPreference != ReadPreferenceSecondaryPreferred {
 		t.Errorf("ReadPreference = %q, want %q", cfg.MongoDB.Connection.ReadPreference, ReadPreferenceSecondaryPreferred)
 	}
-	if cfg.Bootstrap.Strategy != BootstrapStrategyRange || cfg.Bootstrap.BatchDelay != 50*time.Millisecond ||
+	if cfg.Bootstrap.Chunks != 8 || cfg.Bootstrap.BatchDelay != 50*time.Millisecond ||
 		cfg.Bootstrap.MaxConcurrency != 2 || cfg.Bootstrap.SampleSize != 512 {
 		t.Errorf("unexpected bootstrap config: %+v", cfg.Bootstrap)
 	}

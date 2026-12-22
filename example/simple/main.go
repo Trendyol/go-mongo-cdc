@@ -51,8 +51,7 @@ func run() error {
 			ConsumerGroup:          "example-simple",
 			HeartbeatInterval:      10 * time.Second,
 			WorkerTimeout:          90 * time.Second,
-			RebalanceCheckInterval: 10 * time.Second,
-			TotalPartition:         5,
+			RebalanceCheckInterval: 2 * time.Second,
 		},
 		Logger: config.LoggerConfig{LogLevel: "debug"},
 	}

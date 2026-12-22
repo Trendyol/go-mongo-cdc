@@ -10,41 +10,36 @@ import (
 	"github.com/Trendyol/go-mongo-cdc/config"
 	"github.com/Trendyol/go-mongo-cdc/metric"
 	"github.com/Trendyol/go-mongo-cdc/mongo/message"
+	"github.com/Trendyol/go-mongo-cdc/partition"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type noopCheckpointManager struct{}
 
-func (noopCheckpointManager) GetCheckpoint(context.Context, int) (*checkpoint.Info, error) {
+func (noopCheckpointManager) GetStreamState(context.Context) (*checkpoint.StreamState, error) {
 	return nil, nil
 }
 
-func (noopCheckpointManager) SaveResumeToken(context.Context, int, []byte, *bson.Timestamp) error {
+func (noopCheckpointManager) InitStreamState(_ context.Context, ts bson.Timestamp) (*checkpoint.StreamState, error) {
+	return &checkpoint.StreamState{HandoffClusterTime: ts}, nil
+}
+
+func (noopCheckpointManager) AdvanceStreamEpoch(
+	_ context.Context, _ uint64, newEpoch uint64, newTotal int, ts bson.Timestamp,
+) (*checkpoint.StreamState, bool, error) {
+	return &checkpoint.StreamState{Epoch: newEpoch, TotalMembers: newTotal, HandoffClusterTime: ts}, true, nil
+}
+
+func (noopCheckpointManager) SaveSlotCheckpoint(context.Context, uint64, int, int, []byte, *bson.Timestamp) error {
 	return nil
 }
 
-func (noopCheckpointManager) GetResumeToken(context.Context, int) ([]byte, *bson.Timestamp, error) {
-	return nil, nil, nil
-}
-
-func (noopCheckpointManager) ClearResumeToken(context.Context, int) error {
-	return nil
-}
-
-func (noopCheckpointManager) SaveBootstrapProgress(context.Context, int, any) error {
-	return nil
-}
-
-func (noopCheckpointManager) GetBootstrapProgress(context.Context, int) (any, error) {
+func (noopCheckpointManager) GetSlotCheckpoint(context.Context, int) (*checkpoint.SlotCheckpoint, error) {
 	return nil, nil
 }
 
-func (noopCheckpointManager) ClearBootstrapProgress(context.Context, int) error {
-	return nil
-}
-
-func (noopCheckpointManager) SaveBootstrapClusterTime(context.Context, int, bson.Timestamp) error {
-	return nil
+func (noopCheckpointManager) ListEpochSlotCheckpoints(context.Context, uint64) ([]checkpoint.SlotCheckpoint, error) {
+	return nil, nil
 }
 
 func (noopCheckpointManager) GetBootstrapPlan(context.Context) (*checkpoint.BootstrapPlan, error) {
@@ -55,20 +50,44 @@ func (noopCheckpointManager) CreateBootstrapPlan(_ context.Context, plan checkpo
 	return &plan, nil
 }
 
-func (noopCheckpointManager) MarkBootstrapPartitionCompleted(context.Context, int, int) (bool, error) {
+func (noopCheckpointManager) PopulateBootstrapPlan(_ context.Context, plan checkpoint.BootstrapPlan) (*checkpoint.BootstrapPlan, error) {
+	return &plan, nil
+}
+
+func (noopCheckpointManager) EnsureBootstrapChunks(context.Context, uint64, int) error {
+	return nil
+}
+
+func (noopCheckpointManager) ClaimBootstrapChunk(context.Context, uint64, string, time.Time) (*checkpoint.BootstrapChunk, error) {
+	return nil, nil
+}
+
+func (noopCheckpointManager) RenewBootstrapChunkLease(context.Context, uint64, int, string) error {
+	return nil
+}
+
+func (noopCheckpointManager) SaveBootstrapChunkProgress(context.Context, uint64, int, string, any) error {
+	return nil
+}
+
+func (noopCheckpointManager) CompleteBootstrapChunk(context.Context, uint64, int, string) error {
+	return nil
+}
+
+func (noopCheckpointManager) ReleaseBootstrapChunk(context.Context, uint64, int, string) error {
+	return nil
+}
+
+func (noopCheckpointManager) CountIncompleteBootstrapChunks(context.Context, uint64) (int64, error) {
+	return 0, nil
+}
+
+func (noopCheckpointManager) MarkBootstrapPlanCompleted(context.Context, uint64) error {
+	return nil
+}
+
+func (noopCheckpointManager) TriggerResnapshot(context.Context, uint64) (bool, error) {
 	return true, nil
-}
-
-func (noopCheckpointManager) MarkBootstrapPlanCompleted(context.Context) error {
-	return nil
-}
-
-func (noopCheckpointManager) EnsureBootstrapPlanCompleted(context.Context) error {
-	return nil
-}
-
-func (noopCheckpointManager) HasActiveStreamCheckpoints(context.Context) (bool, error) {
-	return false, nil
 }
 
 type rawBSONCursor struct {
@@ -152,8 +171,7 @@ func newBenchmarkPartitionStream(checkpointType string, listener ListenerFunc) (
 			},
 		},
 		Partition: config.PartitionConfig{
-			ConsumerGroup:  "bench",
-			TotalPartition: 15,
+			ConsumerGroup: "bench",
 		},
 		Checkpoint: config.CheckpointConfig{
 			Type:                  checkpointType,
@@ -167,16 +185,18 @@ func newBenchmarkPartitionStream(checkpointType string, listener ListenerFunc) (
 	cfg.SetDefault()
 
 	ps := &partitionStream{
-		cfg:               cfg,
-		metric:            metric.NewMetric("benchdb", "benchcol"),
-		listener:          listener,
-		checkpointManager: noopCheckpointManager{},
-		activeStreams:     make(map[int]*streamWorker),
+		cfg:                   cfg,
+		metric:                metric.NewMetric("benchdb", "benchcol"),
+		listener:              listener,
+		checkpointManager:     noopCheckpointManager{},
+		activeBootstrapChunks: make(map[int]*bootstrapChunkWorker),
 	}
 	worker := &streamWorker{
-		partitionID:   0,
-		lastEventTime: time.Now(),
-		ctx:           context.Background(),
+		topology:        partition.Topology{Epoch: 1, MemberID: "w0", MemberIndex: 0, TotalMembers: 1},
+		partitionID:     0,
+		totalPartitions: 1,
+		lastEventTime:   time.Now(),
+		ctx:             context.Background(),
 	}
 	return ps, worker
 }
@@ -241,18 +261,18 @@ func BenchmarkProcessChangeEvent_ManualAck(b *testing.B) {
 
 func BenchmarkProcessBootstrapEvent_AutoAck(b *testing.B) {
 	doc := newBenchmarkDocument()
-	ps, worker := newBenchmarkPartitionStream(config.CheckpointTypeAuto, func(lc *ListenerContext) error {
+	ps, _ := newBenchmarkPartitionStream(config.CheckpointTypeAuto, func(lc *ListenerContext) error {
 		lc.Ack()
 		return nil
 	})
-	state := &bootstrapProcessState{}
+	cw := &bootstrapChunkWorker{ctx: context.Background(), generation: 1, chunkID: 0, leaseOwner: "w0#b0"}
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		now := time.Now()
 		ev := ps.createInsertEventFromDocument(doc, now)
-		if err := ps.processBootstrapEvent(worker, ev, state, now); err != nil {
+		if err := ps.processBootstrapEvent(cw, ev, now); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -296,18 +316,18 @@ func BenchmarkBootstrapDocumentDispatch_BSONDecode(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	ps, worker := newBenchmarkPartitionStream(config.CheckpointTypeAuto, func(lc *ListenerContext) error {
+	ps, _ := newBenchmarkPartitionStream(config.CheckpointTypeAuto, func(lc *ListenerContext) error {
 		lc.Ack()
 		return nil
 	})
-	state := &bootstrapProcessState{}
+	cw := &bootstrapChunkWorker{ctx: context.Background(), generation: 1, chunkID: 0, leaseOwner: "w0#b0"}
 	cursor := &rawBSONCursor{raw: raw, remaining: b.N}
 
 	b.SetBytes(int64(len(raw)))
 	b.ReportAllocs()
 	b.ResetTimer()
-	for cursor.Next(worker.ctx) {
-		if err := ps.dispatchBootstrapDocumentToListener(worker, cursor, state); err != nil {
+	for cursor.Next(cw.ctx) {
+		if err := ps.dispatchBootstrapChunkDocument(cw, cursor); err != nil {
 			b.Fatal(err)
 		}
 	}

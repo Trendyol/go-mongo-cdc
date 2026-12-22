@@ -43,7 +43,6 @@ const (
 	configMapName   = "mongo-cdc-config"
 	mongoPodName    = "mongodb"
 	mongoSvcName    = "mongodb"
-	totalPartitions = 12
 	testDBName      = "e2edb"
 	testCollName    = "items"
 	testGroupName   = "k8s-e2e-cg"
@@ -76,10 +75,9 @@ type sinkSnapshot struct {
 }
 
 type convergenceSpec struct {
-	wantPods       int
-	wantPartitions int
-	wantRevCounts  map[string]int
-	forbidPods     []string
+	wantPods      int
+	wantRevCounts map[string]int
+	forbidPods    []string
 }
 
 func envOr(name, fallback string) string {
@@ -492,9 +490,11 @@ checkpoint:
   bootstrapQueryBatchSize: 100
   idleHeartbeatInterval: 10s
   maxIdleTime: 30s
+bootstrap:
+  chunks: 8
+  maxConcurrency: 2
 partition:
   consumerGroup: %q
-  totalPartition: %d
   heartbeatInterval: 2s
   workerTimeout: 8s
   rebalanceCheckInterval: 1s
@@ -502,7 +502,7 @@ partition:
 logger:
   logLevel: info
 gracefulShutdownTimeout: 5s
-`, clusterURI, testDBName, testCollName, testGroupName, totalPartitions)
+`, clusterURI, testDBName, testCollName, testGroupName)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -736,15 +736,18 @@ func checkClusterConverged(
 		return nil, fmt.Sprintf("mongodb workers count=%d want=%d", workersCount, spec.wantPods)
 	}
 
-	assignCount, err := db.Collection("partition_assignments_"+testGroupName).CountDocuments(ctx, bson.M{})
-	if err != nil {
-		return nil, fmt.Sprintf("count partition_assignments collection: %v", err)
+	var streamState struct {
+		TotalMembers int `bson:"totalMembers"`
 	}
-	if int(assignCount) != spec.wantPartitions {
-		return nil, fmt.Sprintf("mongodb partition_assignments count=%d want=%d", assignCount, spec.wantPartitions)
+	cpColl := db.Collection(testCollName + "_checkpoints_" + testGroupName)
+	if err := cpColl.FindOne(ctx, bson.M{"_id": testDBName + "_" + testCollName + "_stream_state"}).Decode(&streamState); err != nil {
+		return nil, fmt.Sprintf("query stream_state: %v", err)
+	}
+	if streamState.TotalMembers != spec.wantPods {
+		return nil, fmt.Sprintf("mongodb stream_state totalMembers=%d want=%d", streamState.TotalMembers, spec.wantPods)
 	}
 
-	ownerByPartition := make(map[int]string, spec.wantPartitions)
+	ownerBySlot := make(map[int]string, spec.wantPods)
 	revCounts := make(map[string]int)
 	podNames := make([]string, 0, len(pods.Items))
 
@@ -764,26 +767,26 @@ func checkClusterConverged(
 		if !st.MetricsReady || !st.MetricsHealth {
 			return nil, fmt.Sprintf("pod %s metricsReady=%v metricsHealth=%v", p.Name, st.MetricsReady, st.MetricsHealth)
 		}
-		minExpected := spec.wantPartitions / spec.wantPods
-		maxExpected := (spec.wantPartitions + spec.wantPods - 1) / spec.wantPods
-		if st.OwnedCount < minExpected || st.OwnedCount > maxExpected {
-			return nil, fmt.Sprintf("pod %s owns %d partitions, want balanced [%d..%d]",
-				p.Name, st.OwnedCount, minExpected, maxExpected)
+		if st.OwnedCount != 1 {
+			return nil, fmt.Sprintf("pod %s owns %d stream slot(s), want 1", p.Name, st.OwnedCount)
 		}
 
 		for _, pid := range st.OwnedPartitions {
-			if prev, dup := ownerByPartition[pid]; dup {
-				return nil, fmt.Sprintf("split-brain: partition %d owned by both %s and %s", pid, prev, p.Name)
+			if pid < 0 || pid >= spec.wantPods {
+				return nil, fmt.Sprintf("pod %s owns out-of-range slot %d (want 0..%d)", p.Name, pid, spec.wantPods-1)
 			}
-			ownerByPartition[pid] = p.Name
+			if prev, dup := ownerBySlot[pid]; dup {
+				return nil, fmt.Sprintf("split-brain: slot %d owned by both %s and %s", pid, prev, p.Name)
+			}
+			ownerBySlot[pid] = p.Name
 		}
 
 		metricsBody, mErr := scrapePodMetrics(ctx, cs, ns, p.Name)
 		if mErr != nil {
 			return nil, fmt.Sprintf("scrape /metrics on %s: %v", p.Name, mErr)
 		}
-		wantMetric := fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="%s",database="%s"} %d`,
-			testCollName, testDBName, st.OwnedCount)
+		wantMetric := fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="%s",database="%s"} 1`,
+			testCollName, testDBName)
 		if !hasMetricLine(metricsBody, wantMetric) {
 			return nil, fmt.Sprintf("pod %s /metrics missing exact line %q", p.Name, wantMetric)
 		}
@@ -792,8 +795,8 @@ func checkClusterConverged(
 		podNames = append(podNames, p.Name)
 	}
 
-	if len(ownerByPartition) != spec.wantPartitions {
-		return nil, fmt.Sprintf("total owned partitions=%d want=%d", len(ownerByPartition), spec.wantPartitions)
+	if len(ownerBySlot) != spec.wantPods {
+		return nil, fmt.Sprintf("total owned slots=%d want=%d", len(ownerBySlot), spec.wantPods)
 	}
 	for rev, wantCnt := range spec.wantRevCounts {
 		if revCounts[rev] != wantCnt {
@@ -828,7 +831,7 @@ func dumpDiagnostics(t *testing.T, cs *kubernetes.Clientset, mongoClient *mongo.
 	}
 
 	db := mongoClient.Database(testDBName)
-	for _, collName := range []string{"workers_" + testGroupName, "partition_assignments_" + testGroupName} {
+	for _, collName := range []string{"workers_" + testGroupName, testCollName + "_checkpoints_" + testGroupName} {
 		cur, cErr := db.Collection(collName).Find(ctx, bson.M{})
 		if cErr != nil {
 			continue
@@ -1030,14 +1033,13 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	deployEventSink(t, cs, ns)
 	createConsumerConfigMap(t, cs, ns, clusterURI)
 
-	// 1. Initial 2-pod deployment: converges to 2 ready pods owning all 12 partitions (6 each, zero overlap).
+	// 1. Initial 2-pod deployment: converges to 2 ready pods owning slots 0..1 (1 stream each, zero overlap).
 	deployConsumerDeployment(t, cs, ns, blueDeployName, 2, "v1")
 	pods := waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       2,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v1": 2},
+		wantPods:      2,
+		wantRevCounts: map[string]int{"v1": 2},
 	}, 120*time.Second)
-	t.Logf("phase 1: initial 2-pod deployment converged (partitions=%d): pods=%v", totalPartitions, pods)
+	t.Logf("phase 1: initial 2-pod deployment converged (1 stream/pod): pods=%v", pods)
 
 	snap := waitForSinkKeys(t, cs, mongoClient, ns, bootstrapKeys, "v1", 60*time.Second)
 	for _, k := range bootstrapKeys {
@@ -1123,13 +1125,12 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	}
 	t.Log("phase 1: verified multi-pod bootstrap (60 docs) + live insert/update/replace/delete")
 
-	// 2. Scale UP: 2 -> 4 replicas under active writes.
+	// 2. Scale UP: 2 -> 4 replicas under active writes (streams dynamically scale 2 -> 4).
 	bwUp := startBackgroundWriter(t, coll, "scaleup", "scaleup")
 	scaleDeployment(t, cs, ns, blueDeployName, 4)
 	pods = waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       4,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v1": 4},
+		wantPods:      4,
+		wantRevCounts: map[string]int{"v1": 4},
 	}, 120*time.Second)
 	upBgKeys := bwUp.stop(t)
 	postUpKeys := writeDocBatch(t, coll, "postup", 30, "postup")
@@ -1148,10 +1149,9 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	}
 	delCancel()
 	pods = waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       4,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v1": 4},
-		forbidPods:     []string{victimGraceful},
+		wantPods:      4,
+		wantRevCounts: map[string]int{"v1": 4},
+		forbidPods:    []string{victimGraceful},
 	}, 120*time.Second)
 	gracefulBgKeys := bwGraceful.stop(t)
 	postGracefulKeys := writeDocBatch(t, coll, "postgraceful", 30, "postgraceful")
@@ -1173,10 +1173,9 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	}
 	crashCancel()
 	pods = waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       4,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v1": 4},
-		forbidPods:     []string{victimCrash},
+		wantPods:      4,
+		wantRevCounts: map[string]int{"v1": 4},
+		forbidPods:    []string{victimCrash},
 	}, 120*time.Second)
 	crashBgKeys := bwCrash.stop(t)
 	postCrashKeys := writeDocBatch(t, coll, "postcrash", 30, "postcrash")
@@ -1185,13 +1184,12 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	waitForSinkKeys(t, cs, mongoClient, ns, append(crashBgKeys, postCrashKeys...), "v1", 60*time.Second)
 	t.Logf("phase 4: hard crash of %s pruned & recovered with zero data loss (bg=%d, pods=%v)", victimCrash, len(crashBgKeys), pods)
 
-	// 5. Scale DOWN: 4 -> 2 replicas under active writes.
+	// 5. Scale DOWN: 4 -> 2 replicas under active writes (streams dynamically shrink 4 -> 2).
 	bwDown := startBackgroundWriter(t, coll, "scaledown", "scaledown")
 	scaleDeployment(t, cs, ns, blueDeployName, 2)
 	pods = waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       2,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v1": 2},
+		wantPods:      2,
+		wantRevCounts: map[string]int{"v1": 2},
 	}, 120*time.Second)
 	downBgKeys := bwDown.stop(t)
 	postDownKeys := writeDocBatch(t, coll, "postdown", 30, "postdown")
@@ -1204,9 +1202,8 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	bwRollout := startBackgroundWriter(t, coll, "rollout", "rollout")
 	rolloutUpdateDeploymentRev(t, cs, ns, blueDeployName, "v2")
 	pods = waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       2,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v2": 2},
+		wantPods:      2,
+		wantRevCounts: map[string]int{"v2": 2},
 	}, 150*time.Second)
 	rolloutBgKeys := bwRollout.stop(t)
 	postRolloutKeys := writeDocBatch(t, coll, "postrollout", 30, "postrollout")
@@ -1221,9 +1218,8 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	bwBG := startBackgroundWriter(t, coll, "bluegreen", "bluegreen")
 	deployConsumerDeployment(t, cs, ns, greenDeployName, 2, "green")
 	coexistPods := waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       4,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"v2": 2, "green": 2},
+		wantPods:      4,
+		wantRevCounts: map[string]int{"v2": 2, "green": 2},
 	}, 120*time.Second)
 	t.Logf("phase 7: blue+green 4-pod coexistence converged: pods=%v", coexistPods)
 
@@ -1235,9 +1231,8 @@ func TestK8sE2E_PartitionLifecycle(t *testing.T) {
 	delDepCancel()
 
 	greenPods := waitForClusterConvergence(t, cs, mongoClient, ns, convergenceSpec{
-		wantPods:       2,
-		wantPartitions: totalPartitions,
-		wantRevCounts:  map[string]int{"green": 2},
+		wantPods:      2,
+		wantRevCounts: map[string]int{"green": 2},
 	}, 120*time.Second)
 	bgKeys := bwBG.stop(t)
 	postGreenKeys := writeDocBatch(t, coll, "postgreen", 30, "postgreen")

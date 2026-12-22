@@ -5,8 +5,9 @@
 ## Features
 
 * **Real-time Data Capture** - Captures `insert`, `update` (with `UpdateDescription`), `replace`, and `delete` operations using MongoDB Change Streams with configurable `fullDocument` mode (`updateLookup`, `default`, `whenAvailable`, `required`) and `readPreference`
-* **Scalable Partitioning & 1× Range Bootstrap** - Samples `_id` quantile boundaries to scan each document once across parallel workers during initial snapshot (with optional concurrency cap and batch pacing), then transitions seamlessly to `$toHashedIndexKey`-partitioned Change Streams
-* **Split-Brain-Free Rebalancing & Failover** - Stops surrendered streams and flushes checkpoints before releasing MongoDB locks, with automatic dead-worker recovery
+* **Dynamic Horizontal Scaling (1 Stream per Pod)** - Scales Change Streams automatically (`1 ↔ N` pods) with zero fixed partition limits using MongoDB-backed membership, deterministic topology epochs, two-phase release barriers, and global `clusterTime` handoff checkpoints (zero `$expr` overhead when running a single pod)
+* **1× Chunked Range Bootstrap** - Samples `_id` quantile boundaries into a shared chunk queue scanned collaboratively across workers (`1×` total collection scan, resumable per chunk, optional concurrency cap and batch pacing)
+* **Split-Brain-Free Rebalancing & Failover** - Proactive heartbeat fencing, dead-worker pruning, and two-phase release-before-acquire barriers prevent duplicate ownership across scale-up, scale-down, crashes, rolling updates, and blue/green deployments
 * **Oplog Rollover Protection** - Automatically clears expired checkpoints and re-bootstraps affected partitions when oplog history is lost
 * **Bootstrap Mode** - Full collection snapshot with resumable progress checkpoints and seamless transition into live Change Streams
 * **Flexible Checkpointing** - Supports both `auto` (periodic + batch-threshold) and `manual` (`Commit()` / `CommitBootstrap()`) checkpoint modes
@@ -50,9 +51,9 @@ All benchmarks compare **`go-mongo-cdc`** (`Go 1.27.5`, `mongo-driver/v2 v2.11.0
 | **`go-mongo-cdc` (`p=4`)** | `default` (delta) | **0.432s** | **0.583s** | **23,143 /s** | **1.9×** (`3.5×` cold) | **28.0 MiB** (`11.7×` less) | 1,853 ms |
 
 > **Key takeaways:**
-> - **1-to-1 (`p=1`) vs. Debezium:** `go-mongo-cdc` delivers **2.4–4.3×** higher active throughput (**3.1–7.4×** faster cold-start), **7–18×** lower peak RSS memory (`28–94 MiB` vs. `328–689 MiB`), and comparable or lower MongoDB server CPU.
-> - **Parallel `range` snapshots:** Unlike Debezium's single-threaded per-collection snapshot, `go-mongo-cdc`'s default `bootstrap.strategy: range` splits a single collection across `N` workers with a **`1×` collection scan** (`~50k` docs examined at `p=15` vs. `750k` under legacy `hash`), scaling snapshot throughput up to **23×** faster than Debezium.
-> - **Tuning MongoDB CPU in stream mode:** Each partition runs its own Change Stream cursor, so size `partition.totalPartition` to match actual consumer concurrency (e.g., `1–4` instead of `15` for modest throughput), use `changeStream.fullDocument: default` when deltas suffice (cutting MongoDB CPU ~40–50% on update-heavy workloads), and set `mongodb.connection.readPreference: secondaryPreferred` to offload snapshot and Change Stream CPU off the primary.
+> - **1-to-1 (`1` stream) vs. Debezium:** `go-mongo-cdc` delivers **2.4–4.3×** higher active throughput (**3.1–7.4×** faster cold-start), **7–18×** lower peak RSS memory (`28–94 MiB` vs. `328–689 MiB`), and comparable or lower MongoDB server CPU.
+> - **Parallel `1×` chunked range snapshots:** Unlike Debezium's single-threaded per-collection snapshot, `go-mongo-cdc`'s chunked `_id`-range bootstrap splits a single collection across concurrent workers with a **`1×` collection scan** (`~50k` docs examined vs. `750k` under hash-modulo scans), scaling snapshot throughput up to **23×** faster than Debezium.
+> - **Minimal MongoDB CPU in stream mode:** Dynamic 1-stream-per-pod membership opens only **1 Change Stream per running pod** (zero `$expr` at 1 pod; scales automatically as pods scale). Pair with `changeStream.fullDocument: default` when deltas suffice (~40–50% lower MongoDB CPU on updates) and `mongodb.connection.readPreference: secondaryPreferred` to offload snapshot and Change Stream CPU off the primary.
 
 ## Installation
 
@@ -110,8 +111,7 @@ func main() {
 			ConsumerGroup:          "myapp",
 			HeartbeatInterval:      10 * time.Second,
 			WorkerTimeout:          90 * time.Second,
-			RebalanceCheckInterval: 10 * time.Second,
-			TotalPartition:         15,
+			RebalanceCheckInterval: 2 * time.Second,
 		},
 		Logger: config.LoggerConfig{LogLevel: "info"},
 	}
@@ -217,12 +217,12 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 
 ### Bootstrap Configuration (`bootstrap`)
 
-| Variable                   | Type          | Required | Default | Description                                                                                                                                                              |
-|----------------------------|---------------|----------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `bootstrap.strategy`       | string        | no       | `range` | Initial snapshot partitioning strategy: `range` (samples `_id` boundaries for a `1×` bounded index scan across partitions) or `hash` (`$expr` `$toHashedIndexKey` modulo scan). Single-partition oplog-loss recoveries always use `hash`. |
-| `bootstrap.batchDelay`     | time.Duration | no       | `0s`    | Optional pause between bootstrap batches (`bootstrapQueryBatchSize` docs) per partition to throttle MongoDB read/CPU impact                                               |
-| `bootstrap.maxConcurrency` | int           | no       | `0`     | Maximum number of partitions bootstrapping concurrently per worker (`0` = unlimited)                                                                                     |
-| `bootstrap.sampleSize`     | int           | no       | `0`     | `$sample` size used to estimate `_id` range split points (`0` = auto: `max(totalPartition * 32, 256)`)                                                                    |
+| Variable                   | Type          | Required | Default | Description                                                                                                                |
+|----------------------------|---------------|----------|---------|----------------------------------------------------------------------------------------------------------------------------|
+| `bootstrap.chunks`         | int           | no       | `16`    | Number of `_id`-range chunks to split the initial collection snapshot into (`1×` total collection scan across workers)     |
+| `bootstrap.maxConcurrency` | int           | no       | `4`     | Maximum number of bootstrap chunks scanned concurrently per worker pod                                                     |
+| `bootstrap.batchDelay`     | time.Duration | no       | `0s`    | Optional pause between bootstrap batches (`bootstrapQueryBatchSize` docs) per chunk to throttle MongoDB read/CPU impact    |
+| `bootstrap.sampleSize`     | int           | no       | `0`     | `$sample` size used to estimate `_id` range split points (`0` = auto: `max(chunks * 32, 256)`)                             |
 
 ### Change Stream Configuration (`changeStream`)
 
@@ -231,18 +231,19 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 | `changeStream.fullDocument` | string        | no       | `updateLookup` | Change Stream `fullDocument` option: `updateLookup` (point lookup on updates), `default` (delta-only updates, no lookup), `whenAvailable`, or `required` (MongoDB 6.0+ post-images) |
 | `changeStream.maxAwaitTime` | time.Duration | no       | `5s`           | Maximum server wait time for idle Change Stream `getMore` calls (clamped to `checkpoint.idleHeartbeatInterval`)                                   |
 
-### Partition Configuration (`partition`)
+### Partition &amp; Membership Configuration (`partition`)
 
-| Variable                           | Type          | Required | Default                 | Description                                                                                                                                                              |
-|------------------------------------|---------------|----------|-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `partition.consumerGroup`          | string        | **yes**  |                         | Unique consumer group name. Internal state collections are suffixed with this group (e.g. `workers_<group>`, `partition_assignments_<group>`).                           |
-| `partition.totalPartition`         | int           | no       | `15`                    | Total partition count. Stored on first initialization and immutable afterwards for a given consumer group.                                                               |
-| `partition.heartbeatInterval`      | time.Duration | no       | `10s`                   | Worker & partition heartbeat interval                                                                                                                                    |
-| `partition.workerTimeout`          | time.Duration | no       | `90s`                   | Duration after which silent workers are evicted (must exceed `heartbeatInterval`)                                                                                        |
-| `partition.rebalanceCheckInterval` | time.Duration | no       | `10s`                   | Interval for detecting worker topology changes and rebalancing partitions                                                                                                |
-| `partition.startupDelay`           | time.Duration | no       | `0s`                    | Optional delay before initial partition acquisition during rolling deploys                                                                                               |
-| `partition.workersCollection`      | string        | no       | `workers`               | Base collection name for worker heartbeats                                                                                                                               |
-| `partition.partitionsCollection`   | string        | no       | `partition_assignments` | Base collection name for partition ownership locks                                                                                                                       |
+Each active worker pod dynamically owns **1 Change Stream slot** (`0 .. totalMembers-1`), scaling automatically as pods join or leave via two-phase release barriers and global `clusterTime` checkpoint handoff.
+
+| Variable                           | Type          | Required | Default   | Description                                                                                                                |
+|------------------------------------|---------------|----------|-----------|----------------------------------------------------------------------------------------------------------------------------|
+| `partition.consumerGroup`          | string        | **yes**  |           | Unique consumer group name. Internal state collections are suffixed with this group (e.g. `workers_<group>`).              |
+| `partition.heartbeatInterval`      | time.Duration | no       | `10s`     | Worker heartbeat interval                                                                                                  |
+| `partition.workerTimeout`          | time.Duration | no       | `90s`     | Duration after which silent workers are pruned and proactively fenced (must exceed `heartbeatInterval`)                    |
+| `partition.rebalanceCheckInterval` | time.Duration | no       | `2s`      | Interval for detecting membership topology changes and triggering two-phase rebalances                                     |
+| `partition.rebalanceDelay`         | time.Duration | no       | `0s`      | Optional safety grace delay after a peer departure before opening new-epoch streams                                        |
+| `partition.startupDelay`           | time.Duration | no       | `0s`      | Optional delay before starting during rolling deploys                                                                      |
+| `partition.workersCollection`      | string        | no       | `workers` | Base collection name for active worker membership and release-barrier coordination                                         |
 
 ### Logger & Shutdown Configuration
 
@@ -275,9 +276,9 @@ metric:
   path: /metrics
 
 bootstrap:
-  strategy: range
+  chunks: 16
+  maxConcurrency: 4
   batchDelay: 0s
-  maxConcurrency: 0
 
 changeStream:
   fullDocument: updateLookup
@@ -295,10 +296,9 @@ partition:
   consumerGroup: "myapp"
   heartbeatInterval: 10s
   workerTimeout: 90s
-  rebalanceCheckInterval: 10s
-  totalPartition: 15
+  rebalanceCheckInterval: 2s
+  rebalanceDelay: 0s
   workersCollection: "workers"
-  partitionsCollection: "partition_assignments"
 
 logger:
   logLevel: "info"

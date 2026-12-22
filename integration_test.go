@@ -69,7 +69,7 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-func baseIntegrationConfig(t *testing.T, dbName, collName, consumerGroup string, totalPartitions int) config.Config {
+func baseIntegrationConfig(t *testing.T, dbName, collName, consumerGroup string) config.Config {
 	t.Helper()
 	return config.Config{
 		MongoDB: config.MongoDB{
@@ -86,11 +86,14 @@ func baseIntegrationConfig(t *testing.T, dbName, collName, consumerGroup string,
 		},
 		Partition: config.PartitionConfig{
 			ConsumerGroup:          consumerGroup,
-			TotalPartition:         totalPartitions,
 			HeartbeatInterval:      1 * time.Second,
 			WorkerTimeout:          5 * time.Second,
-			RebalanceCheckInterval: 1 * time.Second,
+			RebalanceCheckInterval: 500 * time.Millisecond,
 			StartupDelay:           0,
+		},
+		Bootstrap: config.BootstrapConfig{
+			Chunks:         4,
+			MaxConcurrency: 2,
 		},
 		Checkpoint: config.CheckpointConfig{
 			Type:                    config.CheckpointTypeAuto,
@@ -208,7 +211,7 @@ func TestIntegration_BootstrapAndLiveChangeStream(t *testing.T) {
 		return nil
 	}
 
-	cfg := baseIntegrationConfig(t, dbName, "items", "it-bootstrap-live", 4)
+	cfg := baseIntegrationConfig(t, dbName, "items", "it-bootstrap-live")
 	conn, err := cdc.NewConnector(cfg, listener)
 	if err != nil {
 		t.Fatalf("NewConnector failed: %v", err)
@@ -313,7 +316,7 @@ func TestIntegration_BootstrapAndLiveChangeStream(t *testing.T) {
 		fmt.Sprintf(`go_mongo_cdc_update_total{collection="items",database="%s"} 5`, dbName),
 		fmt.Sprintf(`go_mongo_cdc_replace_total{collection="items",database="%s"} 2`, dbName),
 		fmt.Sprintf(`go_mongo_cdc_delete_total{collection="items",database="%s"} 3`, dbName),
-		fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 4`, dbName),
+		fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 1`, dbName),
 	}
 	for _, want := range expectedSubstrings {
 		if !strings.Contains(metricsBody, want) {
@@ -347,7 +350,7 @@ func TestIntegration_CheckpointPersistenceAndRestartRecovery(t *testing.T) {
 		run1Boot = make(map[string]bool)
 		run1Live = make(map[string]bool)
 	)
-	cfg1 := baseIntegrationConfig(t, dbName, "items", "it-restart-cg", 4)
+	cfg1 := baseIntegrationConfig(t, dbName, "items", "it-restart-cg")
 	conn1, err := cdc.NewConnector(cfg1, func(lc *stream.ListenerContext) error {
 		mu.Lock()
 		if lc.IsBootstrap {
@@ -403,14 +406,14 @@ func TestIntegration_CheckpointPersistenceAndRestartRecovery(t *testing.T) {
 		}
 	}
 
-	// Start connector 2 with the same consumer group; it must resume from checkpoints without re-bootstrapping!
+	// Start 2 connectors with the same consumer group (different scale 1 -> 2!); they must resume
+	// via global handoff clusterTime without re-bootstrapping!
 	var (
 		mu2      sync.Mutex
 		run2Boot = make(map[string]bool)
 		run2Live = make(map[string]bool)
 	)
-	cfg2 := baseIntegrationConfig(t, dbName, "items", "it-restart-cg", 4)
-	conn2, err := cdc.NewConnector(cfg2, func(lc *stream.ListenerContext) error {
+	listener2 := func(lc *stream.ListenerContext) error {
 		mu2.Lock()
 		if lc.IsBootstrap {
 			run2Boot[fmt.Sprint(lc.Message.DocumentID)] = true
@@ -420,19 +423,31 @@ func TestIntegration_CheckpointPersistenceAndRestartRecovery(t *testing.T) {
 		mu2.Unlock()
 		lc.Ack()
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("NewConnector(2) failed: %v", err)
 	}
-	defer conn2.Close()
+	cfg2a := baseIntegrationConfig(t, dbName, "items", "it-restart-cg")
+	conn2a, err := cdc.NewConnector(cfg2a, listener2)
+	if err != nil {
+		t.Fatalf("NewConnector(2a) failed: %v", err)
+	}
+	defer conn2a.Close()
+
+	cfg2b := baseIntegrationConfig(t, dbName, "items", "it-restart-cg")
+	conn2b, err := cdc.NewConnector(cfg2b, listener2)
+	if err != nil {
+		t.Fatalf("NewConnector(2b) failed: %v", err)
+	}
+	defer conn2b.Close()
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	errCh2 := make(chan error, 1)
-	go func() { errCh2 <- conn2.Start(ctx2) }()
+	errCh2a := make(chan error, 1)
+	errCh2b := make(chan error, 1)
+	go func() { errCh2a <- conn2a.Start(ctx2) }()
+	go func() { errCh2b <- conn2b.Start(ctx2) }()
 
-	waitForReady(t, conn2)
-	waitForCondition(t, 20*time.Second, "run2 catches up all 8 offline docs", func() bool {
+	waitForReady(t, conn2a)
+	waitForReady(t, conn2b)
+	waitForCondition(t, 20*time.Second, "2-worker restart catches up all 8 offline docs", func() bool {
 		mu2.Lock()
 		defer mu2.Unlock()
 		for i := range offlineCount {
@@ -451,13 +466,16 @@ func TestIntegration_CheckpointPersistenceAndRestartRecovery(t *testing.T) {
 	}
 
 	cancel2()
-	if err := <-errCh2; err != nil {
-		t.Fatalf("conn2 shutdown error: %v", err)
+	if err := <-errCh2a; err != nil {
+		t.Fatalf("conn2a shutdown error: %v", err)
+	}
+	if err := <-errCh2b; err != nil {
+		t.Fatalf("conn2b shutdown error: %v", err)
 	}
 }
 
 func TestIntegration_MultiWorkerRebalanceAndFailover(t *testing.T) {
-	_, dbName, coll := setupIntegrationDB(t)
+	client, dbName, coll := setupIntegrationDB(t)
 
 	for i := range 8 {
 		if _, err := coll.InsertOne(context.Background(), bson.M{"_id": fmt.Sprintf("init-%02d", i)}); err != nil {
@@ -472,7 +490,7 @@ func TestIntegration_MultiWorkerRebalanceAndFailover(t *testing.T) {
 		w2Events = make(map[string]int)
 	)
 
-	cfg1 := baseIntegrationConfig(t, dbName, "items", "it-rebalance-cg", 4)
+	cfg1 := baseIntegrationConfig(t, dbName, "items", "it-rebalance-cg")
 	conn1, err := cdc.NewConnector(cfg1, func(lc *stream.ListenerContext) error {
 		id := fmt.Sprint(lc.Message.DocumentID)
 		mu.Lock()
@@ -501,12 +519,13 @@ func TestIntegration_MultiWorkerRebalanceAndFailover(t *testing.T) {
 		defer mu.Unlock()
 		return len(w1Boot) == 8
 	})
-	waitForCondition(t, 15*time.Second, "w1 owns all 4 partitions", func() bool {
-		return strings.Contains(scrapeMetrics(t, addr1), fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 4`, dbName))
+	wantOne := fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 1`, dbName)
+	waitForCondition(t, 15*time.Second, "w1 owns active stream slot", func() bool {
+		return strings.Contains(scrapeMetrics(t, addr1), wantOne)
 	})
 
-	// Start worker 2 in the same consumer group; partitions must rebalance 2 / 2 cleanly.
-	cfg2 := baseIntegrationConfig(t, dbName, "items", "it-rebalance-cg", 4)
+	// Scale UP dynamically: 1 -> 2 workers in the same consumer group (1 stream each, % 2).
+	cfg2 := baseIntegrationConfig(t, dbName, "items", "it-rebalance-cg")
 	conn2, err := cdc.NewConnector(cfg2, func(lc *stream.ListenerContext) error {
 		if !lc.IsBootstrap {
 			id := fmt.Sprint(lc.Message.DocumentID)
@@ -528,14 +547,19 @@ func TestIntegration_MultiWorkerRebalanceAndFailover(t *testing.T) {
 	go func() { errCh2 <- conn2.Start(ctx2) }()
 
 	addr2 := waitForReady(t, conn2)
-	wantTwo := fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 2`, dbName)
-	waitForCondition(t, 25*time.Second, "rebalance to 2 partitions each", func() bool {
-		return strings.Contains(scrapeMetrics(t, addr1), wantTwo) &&
-			strings.Contains(scrapeMetrics(t, addr2), wantTwo)
+	cpColl := client.Database(dbName).Collection("items_checkpoints_it-rebalance-cg")
+	waitForCondition(t, 25*time.Second, "dynamic rebalance to 2 members converged", func() bool {
+		var st struct {
+			TotalMembers int `bson:"totalMembers"`
+		}
+		err := cpColl.FindOne(context.Background(), bson.M{"_id": dbName + "_items_stream_state"}).Decode(&st)
+		return err == nil && st.TotalMembers == 2 &&
+			strings.Contains(scrapeMetrics(t, addr1), wantOne) &&
+			strings.Contains(scrapeMetrics(t, addr2), wantOne)
 	})
 	time.Sleep(1 * time.Second)
 
-	// Insert 24 documents across all 4 partitions; verify union receives every doc exactly once with both workers active.
+	// Insert 24 documents; verify both workers share load cleanly with zero duplicates.
 	const batchCount = 24
 	for i := range batchCount {
 		if _, err := coll.InsertOne(context.Background(), bson.M{"_id": fmt.Sprintf("shared-%02d", i)}); err != nil {
@@ -571,16 +595,19 @@ func TestIntegration_MultiWorkerRebalanceAndFailover(t *testing.T) {
 		t.Errorf("expected both workers to process shared events, got w1=%d w2=%d", w1Shared, w2Shared)
 	}
 
-	// Stop worker 2 and verify worker 1 reclaims all 4 partitions and consumes subsequent writes.
+	// Scale DOWN dynamically: stop worker 2 and verify worker 1 shrinks back to 1 stream (% 1) and consumes all writes.
 	cancel2()
 	if err := <-errCh2; err != nil {
 		t.Fatalf("w2 shutdown error: %v", err)
 	}
 	conn2.Close()
 
-	wantFour := fmt.Sprintf(`go_mongo_cdc_active_partitions{collection="items",database="%s"} 4`, dbName)
-	waitForCondition(t, 25*time.Second, "w1 reclaims all 4 partitions after w2 leaves", func() bool {
-		return strings.Contains(scrapeMetrics(t, addr1), wantFour)
+	waitForCondition(t, 25*time.Second, "w1 rebalances back to 1 member after w2 leaves", func() bool {
+		var st struct {
+			TotalMembers int `bson:"totalMembers"`
+		}
+		err := cpColl.FindOne(context.Background(), bson.M{"_id": dbName + "_items_stream_state"}).Decode(&st)
+		return err == nil && st.TotalMembers == 1 && strings.Contains(scrapeMetrics(t, addr1), wantOne)
 	})
 	time.Sleep(1 * time.Second)
 
@@ -619,7 +646,7 @@ func TestIntegration_ManualCheckpointMode(t *testing.T) {
 		gotLive bool
 	)
 
-	cfg := baseIntegrationConfig(t, dbName, "items", "it-manual-cg", 2)
+	cfg := baseIntegrationConfig(t, dbName, "items", "it-manual-cg")
 	cfg.Checkpoint.Type = config.CheckpointTypeManual
 	conn, err := cdc.NewConnector(cfg, func(lc *stream.ListenerContext) error {
 		// Call Ack() before signaling gotBoot/gotLive so Commit() observes the pending token immediately.
@@ -697,9 +724,9 @@ func TestIntegration_RangeBootstrapFullDocumentDefaultAndReadPreference(t *testi
 		liveInserts  = make(map[string]int)
 	)
 
-	cfg := baseIntegrationConfig(t, dbName, "items", "it-range-opt", 6)
+	cfg := baseIntegrationConfig(t, dbName, "items", "it-range-opt")
 	cfg.MongoDB.Connection.ReadPreference = config.ReadPreferenceSecondaryPreferred
-	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
+	cfg.Bootstrap.Chunks = 6
 	cfg.Bootstrap.MaxConcurrency = 2
 	cfg.Bootstrap.BatchDelay = 2 * time.Millisecond
 	cfg.Checkpoint.BootstrapQueryBatchSize = 10
@@ -741,26 +768,22 @@ func TestIntegration_RangeBootstrapFullDocumentDefaultAndReadPreference(t *testi
 		return len(bootstrapIDs) == seedCount
 	})
 
-	// Verify shared range bootstrap plan persisted and completed across all 6 partitions.
+	// Verify shared chunked bootstrap plan persisted and completed across all 6 chunks.
 	cpColl := client.Database(dbName).Collection("items_checkpoints_it-range-opt")
 	var plan struct {
-		Strategy            string          `bson:"strategy"`
-		Boundaries          []bson.RawValue `bson:"boundaries"`
-		CompletedPartitions []int           `bson:"completedPartitions"`
-		Completed           bool            `bson:"completed"`
+		Boundaries  []bson.RawValue `bson:"boundaries"`
+		TotalChunks int             `bson:"totalChunks"`
+		Completed   bool            `bson:"completed"`
 	}
 	waitForCondition(t, 10*time.Second, "shared bootstrap plan marked completed", func() bool {
 		err := cpColl.FindOne(context.Background(), bson.M{"_id": dbName + "_items_bootstrap_plan"}).Decode(&plan)
 		return err == nil && plan.Completed
 	})
-	if plan.Strategy != config.BootstrapStrategyRange {
-		t.Errorf("plan.Strategy = %q, want %q", plan.Strategy, config.BootstrapStrategyRange)
+	if plan.TotalChunks != 6 {
+		t.Errorf("plan.TotalChunks = %d, want 6", plan.TotalChunks)
 	}
 	if len(plan.Boundaries) != 5 {
 		t.Errorf("plan.Boundaries len = %d, want 5", len(plan.Boundaries))
-	}
-	if len(plan.CompletedPartitions) != 6 {
-		t.Errorf("plan.CompletedPartitions len = %d, want 6", len(plan.CompletedPartitions))
 	}
 
 	// Give change streams a brief moment to attach after barrier lift, then issue live insert & update.
@@ -799,16 +822,15 @@ func TestIntegration_RangeBootstrapFullDocumentDefaultAndReadPreference(t *testi
 	}
 }
 
-func TestIntegration_RangeBootstrapEmptyCollectionAndHashStrategy(t *testing.T) {
+func TestIntegration_RangeBootstrapEmptyCollection(t *testing.T) {
 	_, dbName, coll := setupIntegrationDB(t)
 
-	// 1) Empty collection with range bootstrap across 4 partitions must lift barrier and stream live writes.
+	// Empty collection with chunked range bootstrap must complete immediately and stream live writes.
 	var (
 		mu       sync.Mutex
 		gotRange = make(map[string]int)
 	)
-	cfgRange := baseIntegrationConfig(t, dbName, "items", "it-empty-range", 4)
-	cfgRange.Bootstrap.Strategy = config.BootstrapStrategyRange
+	cfgRange := baseIntegrationConfig(t, dbName, "items", "it-empty-range")
 	connRange, err := cdc.NewConnector(cfgRange, func(lc *stream.ListenerContext) error {
 		if !lc.IsBootstrap {
 			mu.Lock()
@@ -845,43 +867,5 @@ func TestIntegration_RangeBootstrapEmptyCollectionAndHashStrategy(t *testing.T) 
 	cancel1()
 	if err := <-errCh1; err != nil {
 		t.Fatalf("empty range connector shutdown error: %v", err)
-	}
-
-	// 2) Explicit hash bootstrap strategy still snapshots all 8 docs cleanly.
-	var (
-		muHash   sync.Mutex
-		hashBoot = make(map[string]int)
-	)
-	cfgHash := baseIntegrationConfig(t, dbName, "items", "it-hash-strategy", 4)
-	cfgHash.Bootstrap.Strategy = config.BootstrapStrategyHash
-	connHash, err := cdc.NewConnector(cfgHash, func(lc *stream.ListenerContext) error {
-		if lc.IsBootstrap {
-			muHash.Lock()
-			hashBoot[fmt.Sprint(lc.Message.DocumentID)]++
-			muHash.Unlock()
-		}
-		lc.Ack()
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("NewConnector(hash) failed: %v", err)
-	}
-	defer connHash.Close()
-
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	errCh2 := make(chan error, 1)
-	go func() { errCh2 <- connHash.Start(ctx2) }()
-
-	waitForReady(t, connHash)
-	waitForCondition(t, 15*time.Second, "all 8 docs received via hash bootstrap", func() bool {
-		muHash.Lock()
-		defer muHash.Unlock()
-		return len(hashBoot) == 8
-	})
-
-	cancel2()
-	if err := <-errCh2; err != nil {
-		t.Fatalf("hash connector shutdown error: %v", err)
 	}
 }
