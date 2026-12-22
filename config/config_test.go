@@ -54,6 +54,40 @@ func TestConfig_SetDefaultAndValidate(t *testing.T) {
 	if cfg.MongoDB.Timeouts.PingTimeoutMS != 10000 {
 		t.Errorf("default PingTimeoutMS = %d, want 10000", cfg.MongoDB.Timeouts.PingTimeoutMS)
 	}
+	if cfg.MongoDB.Connection.ReadPreference != "" {
+		t.Errorf("default ReadPreference = %q, want empty (defer to URI/primary)", cfg.MongoDB.Connection.ReadPreference)
+	}
+	if cfg.Bootstrap.Strategy != BootstrapStrategyRange {
+		t.Errorf("default Bootstrap.Strategy = %q, want %q", cfg.Bootstrap.Strategy, BootstrapStrategyRange)
+	}
+	if cfg.Bootstrap.BatchDelay != 0 || cfg.Bootstrap.MaxConcurrency != 0 || cfg.Bootstrap.SampleSize != 0 {
+		t.Errorf("unexpected Bootstrap defaults: %+v", cfg.Bootstrap)
+	}
+	if cfg.ChangeStream.FullDocument != FullDocumentUpdateLookup {
+		t.Errorf("default ChangeStream.FullDocument = %q, want %q", cfg.ChangeStream.FullDocument, FullDocumentUpdateLookup)
+	}
+	if cfg.ChangeStream.MaxAwaitTime != DefaultChangeStreamMaxAwaitTime {
+		t.Errorf("default ChangeStream.MaxAwaitTime = %v, want %v", cfg.ChangeStream.MaxAwaitTime, DefaultChangeStreamMaxAwaitTime)
+	}
+
+	// Case-insensitive normalization of ReadPreference, Bootstrap.Strategy, and ChangeStream.FullDocument.
+	cfgNorm := validBaseConfig()
+	cfgNorm.MongoDB.Connection.ReadPreference = "  secondarypreferred "
+	cfgNorm.Bootstrap.Strategy = " HASH "
+	cfgNorm.ChangeStream.FullDocument = " WHENAVAILABLE "
+	cfgNorm.SetDefault()
+	if err := cfgNorm.Validate(); err != nil {
+		t.Fatalf("normalized config failed validation: %v", err)
+	}
+	if cfgNorm.MongoDB.Connection.ReadPreference != ReadPreferenceSecondaryPreferred {
+		t.Errorf("ReadPreference = %q, want %q", cfgNorm.MongoDB.Connection.ReadPreference, ReadPreferenceSecondaryPreferred)
+	}
+	if cfgNorm.Bootstrap.Strategy != BootstrapStrategyHash {
+		t.Errorf("Bootstrap.Strategy = %q, want %q", cfgNorm.Bootstrap.Strategy, BootstrapStrategyHash)
+	}
+	if cfgNorm.ChangeStream.FullDocument != FullDocumentWhenAvailable {
+		t.Errorf("ChangeStream.FullDocument = %q, want %q", cfgNorm.ChangeStream.FullDocument, FullDocumentWhenAvailable)
+	}
 
 	// AuthSource defaults to "admin" when Username is provided on a plain URI,
 	// but is left unset for SRV URIs or URIs with an explicit authSource query parameter.
@@ -229,6 +263,41 @@ func TestConfig_ValidateErrors(t *testing.T) {
 			mutate: func(c *Config) { c.GracefulShutdownTimeout = 0 },
 			substr: "gracefulShutdownTimeout",
 		},
+		{
+			name:   "invalid readPreference",
+			mutate: func(c *Config) { c.MongoDB.Connection.ReadPreference = "closest" },
+			substr: "invalid readPreference",
+		},
+		{
+			name:   "invalid bootstrap strategy",
+			mutate: func(c *Config) { c.Bootstrap.Strategy = "random" },
+			substr: "invalid bootstrap strategy",
+		},
+		{
+			name:   "negative bootstrap batchDelay",
+			mutate: func(c *Config) { c.Bootstrap.BatchDelay = -time.Millisecond },
+			substr: "batchDelay",
+		},
+		{
+			name:   "negative bootstrap maxConcurrency",
+			mutate: func(c *Config) { c.Bootstrap.MaxConcurrency = -1 },
+			substr: "maxConcurrency",
+		},
+		{
+			name:   "negative bootstrap sampleSize",
+			mutate: func(c *Config) { c.Bootstrap.SampleSize = -5 },
+			substr: "sampleSize",
+		},
+		{
+			name:   "invalid changeStream fullDocument",
+			mutate: func(c *Config) { c.ChangeStream.FullDocument = "always" },
+			substr: "invalid fullDocument",
+		},
+		{
+			name:   "non-positive changeStream maxAwaitTime",
+			mutate: func(c *Config) { c.ChangeStream.MaxAwaitTime = 0 },
+			substr: "maxAwaitTime",
+		},
 	}
 
 	for _, tc := range tests {
@@ -325,6 +394,7 @@ mongodb:
     database: "shop"
     collection: "orders"
     authSource: "admin"
+    readPreference: "secondaryPreferred"
     tls:
       enabled: true
       insecureSkipVerify: true
@@ -334,6 +404,14 @@ partition:
   consumerGroup: "orders-cg"
   totalPartition: 8
   startupDelay: 2s
+bootstrap:
+  strategy: range
+  batchDelay: 50ms
+  maxConcurrency: 2
+  sampleSize: 512
+changeStream:
+  fullDocument: default
+  maxAwaitTime: 10s
 checkpoint:
   type: manual
   tokenSaveInterval: 5s
@@ -362,6 +440,16 @@ gracefulShutdownTimeout: 15s
 	}
 	if !cfg.MongoDB.Connection.TLS.Enabled || cfg.Metric.Port != 9091 || cfg.Metric.Path != "/custom-metrics" {
 		t.Errorf("unexpected TLS/metric config: tls=%+v metric=%+v", cfg.MongoDB.Connection.TLS, cfg.Metric)
+	}
+	if cfg.MongoDB.Connection.ReadPreference != ReadPreferenceSecondaryPreferred {
+		t.Errorf("ReadPreference = %q, want %q", cfg.MongoDB.Connection.ReadPreference, ReadPreferenceSecondaryPreferred)
+	}
+	if cfg.Bootstrap.Strategy != BootstrapStrategyRange || cfg.Bootstrap.BatchDelay != 50*time.Millisecond ||
+		cfg.Bootstrap.MaxConcurrency != 2 || cfg.Bootstrap.SampleSize != 512 {
+		t.Errorf("unexpected bootstrap config: %+v", cfg.Bootstrap)
+	}
+	if cfg.ChangeStream.FullDocument != FullDocumentDefault || cfg.ChangeStream.MaxAwaitTime != 10*time.Second {
+		t.Errorf("unexpected changeStream config: %+v", cfg.ChangeStream)
 	}
 
 	jsonPath := filepath.Join(dir, "config.json")
@@ -401,6 +489,8 @@ gracefulShutdownTimeout: 15s
 	roundTripCfg := validBaseConfig()
 	roundTripCfg.Partition.StartupDelay = 0
 	roundTripCfg.Partition.HeartbeatInterval = 7 * time.Second
+	roundTripCfg.Bootstrap.BatchDelay = 25 * time.Millisecond
+	roundTripCfg.ChangeStream.MaxAwaitTime = 8 * time.Second
 	rawJSON, err := json.Marshal(roundTripCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -412,8 +502,10 @@ gracefulShutdownTimeout: 15s
 	if err != nil {
 		t.Fatalf("ReadConfigFile(round-trip int JSON) failed: %v", err)
 	}
-	if parsedRT.Partition.HeartbeatInterval != 7*time.Second || parsedRT.Partition.StartupDelay != 0 {
-		t.Errorf("nanosecond integer durations mismatch: %+v", parsedRT.Partition)
+	if parsedRT.Partition.HeartbeatInterval != 7*time.Second || parsedRT.Partition.StartupDelay != 0 ||
+		parsedRT.Bootstrap.BatchDelay != 25*time.Millisecond || parsedRT.ChangeStream.MaxAwaitTime != 8*time.Second {
+		t.Errorf("nanosecond integer durations mismatch: part=%+v boot=%+v cs=%+v",
+			parsedRT.Partition, parsedRT.Bootstrap, parsedRT.ChangeStream)
 	}
 
 	// Unknown field rejection.

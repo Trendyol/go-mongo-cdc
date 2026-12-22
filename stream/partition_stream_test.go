@@ -119,13 +119,25 @@ func (cs *fakeChangeStream) ResumeToken() []byte {
 
 type fakeCollection struct {
 	connection.Collection
-	findFn  func(ctx context.Context, filter any) (connection.Cursor, error)
-	watchFn func(ctx context.Context, pipeline any, opts ...options.Lister[options.ChangeStreamOptions]) (connection.ChangeStream, error)
+	findFn      func(ctx context.Context, filter any) (connection.Cursor, error)
+	aggregateFn func(ctx context.Context, pipeline any) (connection.Cursor, error)
+	watchFn     func(ctx context.Context, pipeline any, opts ...options.Lister[options.ChangeStreamOptions]) (connection.ChangeStream, error)
 }
 
 func (f *fakeCollection) Find(ctx context.Context, filter any, _ ...options.Lister[options.FindOptions]) (connection.Cursor, error) {
 	if f.findFn != nil {
 		return f.findFn(ctx, filter)
+	}
+	return &fakeCursor{}, nil
+}
+
+func (f *fakeCollection) Aggregate(
+	ctx context.Context,
+	pipeline any,
+	_ ...options.Lister[options.AggregateOptions],
+) (connection.Cursor, error) {
+	if f.aggregateFn != nil {
+		return f.aggregateFn(ctx, pipeline)
 	}
 	return &fakeCursor{}, nil
 }
@@ -143,11 +155,19 @@ func (f *fakeCollection) Watch(
 
 type fakeDatabase struct {
 	connection.Database
-	runCommandFn func(ctx context.Context, cmd any) connection.SingleResult
+	runCommandFn      func(ctx context.Context, cmd any) connection.SingleResult
+	readPrefs         []*readpref.ReadPref
+	collectionOptCall int
 }
 
 func (d *fakeDatabase) Collection(_ string) connection.Collection { return &fakeCollection{} }
-func (d *fakeDatabase) CollectionWithReadPref(_ string, _ *readpref.ReadPref) connection.Collection {
+func (d *fakeDatabase) CollectionWithReadPref(_ string, rp *readpref.ReadPref) connection.Collection {
+	d.readPrefs = append(d.readPrefs, rp)
+	return &fakeCollection{}
+}
+
+func (d *fakeDatabase) CollectionWithOptions(_ string, _ ...options.Lister[options.CollectionOptions]) connection.Collection {
+	d.collectionOptCall++
 	return &fakeCollection{}
 }
 
@@ -167,11 +187,14 @@ type fakeCheckpointManager struct {
 	getBootstrapProgressFn  func(ctx context.Context, partitionID int) (any, error)
 	clearBootstrapFn        func(ctx context.Context, partitionID int) error
 	saveBootstrapCTFn       func(ctx context.Context, partitionID int, ct bson.Timestamp) error
+	hasActiveStreamCPFn     func(ctx context.Context) (bool, error)
 
+	plan             *checkpoint.BootstrapPlan
 	savedTokens      [][]byte
 	savedBootstrapID []any
 	clearedTokens    int
 	clearedBootstrap int
+	ensuredPlanDone  int
 }
 
 func (f *fakeCheckpointManager) GetCheckpoint(ctx context.Context, partitionID int) (*checkpoint.Info, error) {
@@ -261,6 +284,77 @@ func (f *fakeCheckpointManager) SaveBootstrapClusterTime(ctx context.Context, pa
 		return f.saveBootstrapCTFn(ctx, partitionID, ct)
 	}
 	return nil
+}
+
+func (f *fakeCheckpointManager) GetBootstrapPlan(_ context.Context) (*checkpoint.BootstrapPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.plan == nil {
+		return nil, nil
+	}
+	cp := *f.plan
+	cp.CompletedPartitions = slices.Clone(f.plan.CompletedPartitions)
+	cp.Boundaries = slices.Clone(f.plan.Boundaries)
+	return &cp, nil
+}
+
+func (f *fakeCheckpointManager) CreateBootstrapPlan(_ context.Context, plan checkpoint.BootstrapPlan) (*checkpoint.BootstrapPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.plan == nil {
+		cp := plan
+		cp.CompletedPartitions = slices.Clone(plan.CompletedPartitions)
+		cp.Boundaries = slices.Clone(plan.Boundaries)
+		f.plan = &cp
+	}
+	out := *f.plan
+	out.CompletedPartitions = slices.Clone(f.plan.CompletedPartitions)
+	out.Boundaries = slices.Clone(f.plan.Boundaries)
+	return &out, nil
+}
+
+func (f *fakeCheckpointManager) MarkBootstrapPartitionCompleted(_ context.Context, partitionID, totalPartition int) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.plan == nil {
+		return true, nil
+	}
+	if !slices.Contains(f.plan.CompletedPartitions, partitionID) {
+		f.plan.CompletedPartitions = append(f.plan.CompletedPartitions, partitionID)
+	}
+	if f.plan.Completed || (totalPartition > 0 && len(f.plan.CompletedPartitions) >= totalPartition) {
+		f.plan.Completed = true
+		return true, nil
+	}
+	return false, nil
+}
+
+func (f *fakeCheckpointManager) MarkBootstrapPlanCompleted(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.plan != nil {
+		f.plan.Completed = true
+	}
+	return nil
+}
+
+func (f *fakeCheckpointManager) EnsureBootstrapPlanCompleted(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensuredPlanDone++
+	if f.plan == nil {
+		f.plan = &checkpoint.BootstrapPlan{Strategy: config.BootstrapStrategyHash, Completed: true}
+	} else {
+		f.plan.Completed = true
+	}
+	return nil
+}
+
+func (f *fakeCheckpointManager) HasActiveStreamCheckpoints(ctx context.Context) (bool, error) {
+	if f.hasActiveStreamCPFn != nil {
+		return f.hasActiveStreamCPFn(ctx)
+	}
+	return false, nil
 }
 
 type fakePartitionManager struct {
@@ -852,5 +946,296 @@ func TestPartitionFilterAndPipeline_SingleVsMultiPartition(t *testing.T) {
 	}
 	if got := multiPS.buildPartitionedChangeStreamPipeline(2); len(got) != 2 {
 		t.Fatalf("multi-partition pipeline should have 2 $match stages, got %d", len(got))
+	}
+}
+
+func rawID(t *testing.T, v any) bson.RawValue {
+	t.Helper()
+	typ, data, err := bson.MarshalValue(v)
+	if err != nil {
+		t.Fatalf("MarshalValue(%v): %v", v, err)
+	}
+	return bson.RawValue{Type: typ, Value: data}
+}
+
+func TestRangeBootstrap_BoundariesRangesAndFilters(t *testing.T) {
+	// Fewer than 2 IDs -> nil boundaries; partition 0 gets unbounded, partition >0 is empty.
+	if got := selectRangeBoundaries([]bson.RawValue{rawID(t, "only")}, 4); len(got) != 0 {
+		t.Fatalf("expected 0 boundaries for 1 doc, got %d", len(got))
+	}
+	r0 := resolveBootstrapRange(0, nil)
+	if r0.empty || r0.hasLower || r0.hasUpper {
+		t.Fatalf("partition 0 with 0 boundaries should be unbounded, got %+v", r0)
+	}
+	if !resolveBootstrapRange(1, nil).empty {
+		t.Fatal("partition 1 with 0 boundaries should be empty")
+	}
+
+	// 12 sorted IDs split across 4 partitions -> 3 strictly increasing boundaries: idx 3, 6, 9.
+	ids := make([]bson.RawValue, 12)
+	for i := range 12 {
+		ids[i] = rawID(t, int32(i))
+	}
+	bounds := selectRangeBoundaries(ids, 4)
+	if len(bounds) != 3 {
+		t.Fatalf("boundaries len = %d, want 3", len(bounds))
+	}
+	for i, want := range []int32{3, 6, 9} {
+		var got int32
+		if err := bounds[i].Unmarshal(&got); err != nil || got != want {
+			t.Errorf("bounds[%d] = (%d, %v), want %d", i, got, err, want)
+		}
+	}
+
+	// Verify fresh and resumed filters for first, middle, and last partitions (single _id key, no $expr).
+	f0 := createRangeBootstrapFilter(resolveBootstrapRange(0, bounds), nil)
+	if len(f0) != 1 || f0[0].Key != "_id" {
+		t.Fatalf("partition 0 filter = %v, want single _id predicate", f0)
+	}
+	f1 := createRangeBootstrapFilter(resolveBootstrapRange(1, bounds), nil)
+	f1Cond := f1[0].Value.(bson.D)
+	if len(f1Cond) != 2 || f1Cond[0].Key != "$gte" || f1Cond[1].Key != "$lt" {
+		t.Fatalf("partition 1 fresh filter = %v, want {$gte, $lt}", f1Cond)
+	}
+	f1Resume := createRangeBootstrapFilter(resolveBootstrapRange(1, bounds), int32(4))
+	f1ResumeCond := f1Resume[0].Value.(bson.D)
+	if len(f1ResumeCond) != 2 || f1ResumeCond[0].Key != "$gt" || f1ResumeCond[1].Key != "$lt" {
+		t.Fatalf("partition 1 resumed filter = %v, want {$gt, $lt}", f1ResumeCond)
+	}
+	f3 := createRangeBootstrapFilter(resolveBootstrapRange(3, bounds), nil)
+	f3Cond := f3[0].Value.(bson.D)
+	if len(f3Cond) != 1 || f3Cond[0].Key != "$gte" {
+		t.Fatalf("partition 3 fresh filter = %v, want {$gte}", f3Cond)
+	}
+	f3Resume := createRangeBootstrapFilter(resolveBootstrapRange(3, bounds), int32(10))
+	f3ResumeCond := f3Resume[0].Value.(bson.D)
+	if len(f3ResumeCond) != 1 || f3ResumeCond[0].Key != "$gt" {
+		t.Fatalf("partition 3 resumed filter = %v, want {$gt}", f3ResumeCond)
+	}
+}
+
+func TestRangeBootstrap_SamplingBarrierConcurrencyAndBatchDelay(t *testing.T) {
+	cfg := testConfig()
+	cfg.Partition.TotalPartition = 3
+	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
+	cfg.Bootstrap.MaxConcurrency = 2
+	cfg.Bootstrap.BatchDelay = 5 * time.Millisecond
+	cfg.Checkpoint.BootstrapQueryBatchSize = 2
+
+	var (
+		sampleCalls  atomic.Int32
+		activeScans  atomic.Int32
+		maxConcScans atomic.Int32
+		seenFilters  sync.Mutex
+		filters      []bson.D
+	)
+
+	coll := &fakeCollection{
+		aggregateFn: func(_ context.Context, _ any) (connection.Cursor, error) {
+			sampleCalls.Add(1)
+			return &fakeCursor{
+				docs: []any{
+					bson.M{"_id": "a"},
+					bson.M{"_id": "b"},
+					bson.M{"_id": "c"},
+					bson.M{"_id": "d"},
+					bson.M{"_id": "e"},
+					bson.M{"_id": "f"},
+				},
+			}, nil
+		},
+		findFn: func(_ context.Context, filter any) (connection.Cursor, error) {
+			cur := activeScans.Add(1)
+			for {
+				prev := maxConcScans.Load()
+				if cur <= prev || maxConcScans.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			activeScans.Add(-1)
+
+			seenFilters.Lock()
+			if d, ok := filter.(bson.D); ok {
+				filters = append(filters, d)
+			}
+			seenFilters.Unlock()
+
+			return &fakeCursor{
+				docs: []any{
+					bson.M{"_id": "doc-1"},
+					bson.M{"_id": "doc-2"},
+					bson.M{"_id": "doc-3"},
+				},
+			}, nil
+		},
+	}
+
+	cpMgr := &fakeCheckpointManager{}
+	ps := &partitionStream{
+		cfg:               cfg,
+		metric:            metric.NewMetric("shop", "orders"),
+		database:          &fakeDatabase{},
+		collection:        coll,
+		checkpointManager: cpMgr,
+		partitionManager:  &fakePartitionManager{owned: true},
+		bootstrapSem:      make(chan struct{}, cfg.Bootstrap.MaxConcurrency),
+		rangeBarrierCh:    make(chan struct{}),
+		listener: func(lc *ListenerContext) error {
+			lc.Ack()
+			return nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 3)
+	for pid := range 3 {
+		wg.Add(1)
+		go func(partitionID int) {
+			defer wg.Done()
+			w := &streamWorker{partitionID: partitionID, ctx: context.Background()}
+			if _, err := ps.runBootstrapPhase(w, nil, nil); err != nil {
+				errCh <- err
+				return
+			}
+			if err := ps.waitForRangeBootstrapBarrierIfNeeded(w.ctx, partitionID); err != nil {
+				errCh <- err
+			}
+		}(pid)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("range bootstrap worker error: %v", err)
+	}
+
+	if sampleCalls.Load() != 1 {
+		t.Errorf("$sample Aggregate called %d times, want 1 (shared across local partitions)", sampleCalls.Load())
+	}
+	if maxConcScans.Load() > 2 {
+		t.Errorf("max concurrent bootstrap scans = %d, want <= 2", maxConcScans.Load())
+	}
+	if !ps.isRangeBarrierCompleted() {
+		t.Error("expected range bootstrap barrier to complete after all 3 partitions finished")
+	}
+	seenFilters.Lock()
+	for _, f := range filters {
+		for _, e := range f {
+			if e.Key == "$expr" {
+				t.Errorf("range bootstrap filter unexpectedly used $expr: %v", f)
+			}
+		}
+	}
+	seenFilters.Unlock()
+}
+
+func TestRangeBootstrap_LegacyActiveCheckpointsFallbackToHash(t *testing.T) {
+	cfg := testConfig()
+	cfg.Partition.TotalPartition = 4
+	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
+
+	cpMgr := &fakeCheckpointManager{
+		hasActiveStreamCPFn: func(_ context.Context) (bool, error) { return true, nil },
+	}
+	ps := &partitionStream{
+		cfg:               cfg,
+		metric:            metric.NewMetric("shop", "orders"),
+		database:          &fakeDatabase{},
+		collection:        &fakeCollection{},
+		checkpointManager: cpMgr,
+		rangeBarrierCh:    make(chan struct{}),
+	}
+
+	plan, err := ps.ensureRangeBootstrapPlan(context.Background(), nil, nil)
+	if err != nil {
+		t.Fatalf("ensureRangeBootstrapPlan failed: %v", err)
+	}
+	if plan != nil {
+		t.Fatalf("expected nil range plan when legacy stream checkpoints exist, got %+v", plan)
+	}
+	if cpMgr.ensuredPlanDone != 1 {
+		t.Errorf("expected EnsureBootstrapPlanCompleted called once, got %d", cpMgr.ensuredPlanDone)
+	}
+}
+
+func TestBuildChangeStreamOptions_FullDocumentAndMaxAwaitTime(t *testing.T) {
+	tests := []struct {
+		mode string
+		want options.FullDocument
+	}{
+		{mode: "", want: options.UpdateLookup},
+		{mode: config.FullDocumentDefault, want: options.Default},
+		{mode: config.FullDocumentUpdateLookup, want: options.UpdateLookup},
+		{mode: config.FullDocumentWhenAvailable, want: options.WhenAvailable},
+		{mode: config.FullDocumentRequired, want: options.Required},
+	}
+	for _, tc := range tests {
+		if got := resolveFullDocumentOption(tc.mode); got != tc.want {
+			t.Errorf("resolveFullDocumentOption(%q) = %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+
+	cfg := testConfig()
+	cfg.ChangeStream.FullDocument = config.FullDocumentDefault
+	cfg.ChangeStream.MaxAwaitTime = 10 * time.Second
+	cfg.Checkpoint.IdleHeartbeatInterval = 3 * time.Second
+	ps := &partitionStream{cfg: cfg}
+
+	builder := ps.buildChangeStreamOptions(0, nil, nil)
+	var csOpts options.ChangeStreamOptions
+	for _, fn := range builder.List() {
+		if err := fn(&csOpts); err != nil {
+			t.Fatalf("apply ChangeStreamOptions: %v", err)
+		}
+	}
+	if csOpts.FullDocument == nil || *csOpts.FullDocument != options.Default {
+		t.Errorf("FullDocument = %v, want default", csOpts.FullDocument)
+	}
+	if csOpts.MaxAwaitTime == nil || *csOpts.MaxAwaitTime != 3*time.Second {
+		t.Errorf("MaxAwaitTime = %v, want 3s (clamped to IdleHeartbeatInterval)", csOpts.MaxAwaitTime)
+	}
+}
+
+type fakeClientForStream struct {
+	connection.Client
+	db *fakeDatabase
+}
+
+func (c *fakeClientForStream) Database(_ string) connection.Database { return c.db }
+
+func TestNewPartitionStream_ReadPreferenceRouting(t *testing.T) {
+	db := &fakeDatabase{}
+	client := &fakeClientForStream{db: db}
+
+	cfg := testConfig()
+	cfg.MongoDB.Connection.ReadPreference = config.ReadPreferenceSecondaryPreferred
+	cfg.Bootstrap.MaxConcurrency = 3
+	cfg.SetDefault()
+
+	psIface := NewPartitionStream(client, cfg, metric.NewMetric("shop", "orders"), func(_ *ListenerContext) error { return nil }, "w1")
+	ps := psIface.(*partitionStream)
+
+	if ps.streamReadPref == nil || ps.streamReadPref.Mode() != readpref.SecondaryPreferredMode {
+		t.Fatalf("streamReadPref = %v, want SecondaryPreferred", ps.streamReadPref)
+	}
+	if db.collectionOptCall != 1 {
+		t.Errorf("expected CollectionWithOptions (readConcern majority + secondaryPreferred) for bootstrap, got %d calls", db.collectionOptCall)
+	}
+	if cap(ps.bootstrapSem) != 3 {
+		t.Errorf("bootstrapSem cap = %d, want 3", cap(ps.bootstrapSem))
+	}
+	// Change stream collection gets SecondaryPreferred; checkpoints stay Primary.
+	foundSecPref := false
+	foundPrimary := false
+	for _, rp := range db.readPrefs {
+		if rp != nil && rp.Mode() == readpref.SecondaryPreferredMode {
+			foundSecPref = true
+		}
+		if rp != nil && rp.Mode() == readpref.PrimaryMode {
+			foundPrimary = true
+		}
+	}
+	if !foundSecPref || !foundPrimary {
+		t.Errorf("expected both SecondaryPreferred (change stream) and Primary (checkpoints) readPrefs, got %v", db.readPrefs)
 	}
 }

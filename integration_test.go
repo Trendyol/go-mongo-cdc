@@ -677,3 +677,211 @@ func TestIntegration_ManualCheckpointMode(t *testing.T) {
 		t.Fatalf("manual connector shutdown error: %v", err)
 	}
 }
+
+func TestIntegration_RangeBootstrapFullDocumentDefaultAndReadPreference(t *testing.T) {
+	client, dbName, coll := setupIntegrationDB(t)
+
+	const seedCount = 60
+	seedDocs := make([]any, 0, seedCount)
+	for i := range seedCount {
+		seedDocs = append(seedDocs, bson.M{"_id": fmt.Sprintf("range-%03d", i), "v": i})
+	}
+	if _, err := coll.InsertMany(context.Background(), seedDocs); err != nil {
+		t.Fatalf("seed InsertMany failed: %v", err)
+	}
+
+	var (
+		mu           sync.Mutex
+		bootstrapIDs = make(map[string]int)
+		liveUpdates  = make(map[string]message.Message)
+		liveInserts  = make(map[string]int)
+	)
+
+	cfg := baseIntegrationConfig(t, dbName, "items", "it-range-opt", 6)
+	cfg.MongoDB.Connection.ReadPreference = config.ReadPreferenceSecondaryPreferred
+	cfg.Bootstrap.Strategy = config.BootstrapStrategyRange
+	cfg.Bootstrap.MaxConcurrency = 2
+	cfg.Bootstrap.BatchDelay = 2 * time.Millisecond
+	cfg.Checkpoint.BootstrapQueryBatchSize = 10
+	cfg.ChangeStream.FullDocument = config.FullDocumentDefault
+	cfg.ChangeStream.MaxAwaitTime = 5 * time.Second
+
+	conn, err := cdc.NewConnector(cfg, func(lc *stream.ListenerContext) error {
+		id := fmt.Sprint(lc.Message.DocumentID)
+		mu.Lock()
+		if lc.IsBootstrap {
+			bootstrapIDs[id]++
+		} else {
+			switch lc.Message.OperationType {
+			case message.OperationInsert:
+				liveInserts[id]++
+			case message.OperationUpdate:
+				liveUpdates[id] = lc.Message
+			default:
+			}
+		}
+		mu.Unlock()
+		lc.Ack()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewConnector failed: %v", err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- conn.Start(ctx) }()
+
+	waitForReady(t, conn)
+	waitForCondition(t, 20*time.Second, "all 60 range-bootstrapped docs", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(bootstrapIDs) == seedCount
+	})
+
+	// Verify shared range bootstrap plan persisted and completed across all 6 partitions.
+	cpColl := client.Database(dbName).Collection("items_checkpoints_it-range-opt")
+	var plan struct {
+		Strategy            string          `bson:"strategy"`
+		Boundaries          []bson.RawValue `bson:"boundaries"`
+		CompletedPartitions []int           `bson:"completedPartitions"`
+		Completed           bool            `bson:"completed"`
+	}
+	waitForCondition(t, 10*time.Second, "shared bootstrap plan marked completed", func() bool {
+		err := cpColl.FindOne(context.Background(), bson.M{"_id": dbName + "_items_bootstrap_plan"}).Decode(&plan)
+		return err == nil && plan.Completed
+	})
+	if plan.Strategy != config.BootstrapStrategyRange {
+		t.Errorf("plan.Strategy = %q, want %q", plan.Strategy, config.BootstrapStrategyRange)
+	}
+	if len(plan.Boundaries) != 5 {
+		t.Errorf("plan.Boundaries len = %d, want 5", len(plan.Boundaries))
+	}
+	if len(plan.CompletedPartitions) != 6 {
+		t.Errorf("plan.CompletedPartitions len = %d, want 6", len(plan.CompletedPartitions))
+	}
+
+	// Give change streams a brief moment to attach after barrier lift, then issue live insert & update.
+	time.Sleep(1 * time.Second)
+	if _, err := coll.InsertOne(context.Background(), bson.M{"_id": "range-live-1", "v": 1}); err != nil {
+		t.Fatalf("live insert failed: %v", err)
+	}
+	if _, err := coll.UpdateOne(context.Background(), bson.M{"_id": "range-005"}, bson.M{"$set": bson.M{"v": 999}}); err != nil {
+		t.Fatalf("live update failed: %v", err)
+	}
+
+	waitForCondition(t, 15*time.Second, "live insert and delta-only update received", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveInserts["range-live-1"] == 1 && len(liveUpdates) == 1
+	})
+
+	mu.Lock()
+	for id, count := range bootstrapIDs {
+		if count != 1 {
+			t.Errorf("bootstrap doc %s delivered %d times, want 1", id, count)
+		}
+	}
+	upd := liveUpdates["range-005"]
+	if upd.FullDocument != nil {
+		t.Errorf("expected FullDocument == nil when fullDocument=default, got %+v", upd.FullDocument)
+	}
+	if upd.UpdateDescription == nil || upd.UpdateDescription.UpdatedFields["v"] != int32(999) {
+		t.Errorf("unexpected UpdateDescription for default fullDocument mode: %+v", upd.UpdateDescription)
+	}
+	mu.Unlock()
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("range connector shutdown error: %v", err)
+	}
+}
+
+func TestIntegration_RangeBootstrapEmptyCollectionAndHashStrategy(t *testing.T) {
+	_, dbName, coll := setupIntegrationDB(t)
+
+	// 1) Empty collection with range bootstrap across 4 partitions must lift barrier and stream live writes.
+	var (
+		mu       sync.Mutex
+		gotRange = make(map[string]int)
+	)
+	cfgRange := baseIntegrationConfig(t, dbName, "items", "it-empty-range", 4)
+	cfgRange.Bootstrap.Strategy = config.BootstrapStrategyRange
+	connRange, err := cdc.NewConnector(cfgRange, func(lc *stream.ListenerContext) error {
+		if !lc.IsBootstrap {
+			mu.Lock()
+			gotRange[fmt.Sprint(lc.Message.DocumentID)]++
+			mu.Unlock()
+		}
+		lc.Ack()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(empty range) failed: %v", err)
+	}
+	defer connRange.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	errCh1 := make(chan error, 1)
+	go func() { errCh1 <- connRange.Start(ctx1) }()
+
+	waitForReady(t, connRange)
+	time.Sleep(1 * time.Second)
+
+	for i := range 8 {
+		if _, err := coll.InsertOne(context.Background(), bson.M{"_id": fmt.Sprintf("empty-live-%d", i)}); err != nil {
+			t.Fatalf("insert %d failed: %v", i, err)
+		}
+	}
+	waitForCondition(t, 15*time.Second, "all 8 docs received after empty range bootstrap", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(gotRange) == 8
+	})
+
+	cancel1()
+	if err := <-errCh1; err != nil {
+		t.Fatalf("empty range connector shutdown error: %v", err)
+	}
+
+	// 2) Explicit hash bootstrap strategy still snapshots all 8 docs cleanly.
+	var (
+		muHash   sync.Mutex
+		hashBoot = make(map[string]int)
+	)
+	cfgHash := baseIntegrationConfig(t, dbName, "items", "it-hash-strategy", 4)
+	cfgHash.Bootstrap.Strategy = config.BootstrapStrategyHash
+	connHash, err := cdc.NewConnector(cfgHash, func(lc *stream.ListenerContext) error {
+		if lc.IsBootstrap {
+			muHash.Lock()
+			hashBoot[fmt.Sprint(lc.Message.DocumentID)]++
+			muHash.Unlock()
+		}
+		lc.Ack()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(hash) failed: %v", err)
+	}
+	defer connHash.Close()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	errCh2 := make(chan error, 1)
+	go func() { errCh2 <- connHash.Start(ctx2) }()
+
+	waitForReady(t, connHash)
+	waitForCondition(t, 15*time.Second, "all 8 docs received via hash bootstrap", func() bool {
+		muHash.Lock()
+		defer muHash.Unlock()
+		return len(hashBoot) == 8
+	})
+
+	cancel2()
+	if err := <-errCh2; err != nil {
+		t.Fatalf("hash connector shutdown error: %v", err)
+	}
+}

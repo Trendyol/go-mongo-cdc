@@ -32,6 +32,24 @@ type Manager interface {
 	GetBootstrapProgress(ctx context.Context, partitionID int) (any, error)
 	ClearBootstrapProgress(ctx context.Context, partitionID int) error
 	SaveBootstrapClusterTime(ctx context.Context, partitionID int, clusterTime bson.Timestamp) error
+	GetBootstrapPlan(ctx context.Context) (*BootstrapPlan, error)
+	CreateBootstrapPlan(ctx context.Context, plan BootstrapPlan) (*BootstrapPlan, error)
+	MarkBootstrapPartitionCompleted(ctx context.Context, partitionID, totalPartition int) (bool, error)
+	MarkBootstrapPlanCompleted(ctx context.Context) error
+	EnsureBootstrapPlanCompleted(ctx context.Context) error
+	HasActiveStreamCheckpoints(ctx context.Context) (bool, error)
+}
+
+// BootstrapPlan persists the shared initial bootstrap plan (strategy, pre-scan cluster time,
+// _id range boundaries, and partition completion state) across all workers in a consumer group.
+type BootstrapPlan struct {
+	CreatedAt           time.Time       `bson:"createdAt"`
+	ID                  string          `bson:"_id"`
+	Strategy            string          `bson:"strategy"`
+	Boundaries          []bson.RawValue `bson:"boundaries,omitempty"`
+	CompletedPartitions []int           `bson:"completedPartitions,omitempty"`
+	StartClusterTime    bson.Timestamp  `bson:"startClusterTime"`
+	Completed           bool            `bson:"completed"`
 }
 
 type Info struct {
@@ -68,6 +86,10 @@ func NewManager(client connection.Client, database, collection, consumerGroup st
 
 func (m *manager) getCheckpointID(partitionID int) string {
 	return fmt.Sprintf("%s_%s_partition_%d", m.database, m.collName, partitionID)
+}
+
+func (m *manager) getBootstrapPlanID() string {
+	return fmt.Sprintf("%s_%s_bootstrap_plan", m.database, m.collName)
 }
 
 func (m *manager) GetCheckpoint(ctx context.Context, partitionID int) (*Info, error) {
@@ -230,6 +252,137 @@ func (m *manager) SaveBootstrapClusterTime(ctx context.Context, partitionID int,
 		_, err := m.collection.UpdateOne(ctx, filter, update, opts)
 		return err
 	})
+}
+
+func (m *manager) GetBootstrapPlan(ctx context.Context) (*BootstrapPlan, error) {
+	planID := m.getBootstrapPlanID()
+	var plan BootstrapPlan
+	err := m.collection.FindOne(ctx, bson.M{fieldID: planID}).Decode(&plan)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &plan, nil
+}
+
+// CreateBootstrapPlan atomically inserts the shared bootstrap plan. If another worker inserted a
+// plan concurrently, the existing winning plan is fetched and returned so all workers agree on
+// identical boundaries and startClusterTime.
+func (m *manager) CreateBootstrapPlan(ctx context.Context, plan BootstrapPlan) (*BootstrapPlan, error) {
+	plan.ID = m.getBootstrapPlanID()
+	if plan.CreatedAt.IsZero() {
+		plan.CreatedAt = time.Now()
+	}
+
+	_, err := m.collection.InsertOne(ctx, plan)
+	if err == nil {
+		return &plan, nil
+	}
+	if mongo.IsDuplicateKeyError(err) {
+		existing, getErr := m.GetBootstrapPlan(ctx)
+		if getErr != nil {
+			return nil, fmt.Errorf("fetch concurrent bootstrap plan: %w", getErr)
+		}
+		if existing != nil {
+			return existing, nil
+		}
+	}
+	return nil, err
+}
+
+func (m *manager) MarkBootstrapPartitionCompleted(ctx context.Context, partitionID, totalPartition int) (bool, error) {
+	planID := m.getBootstrapPlanID()
+	filter := bson.M{fieldID: planID}
+	update := bson.M{
+		"$addToSet": bson.M{
+			"completedPartitions": partitionID,
+		},
+		opSet: bson.M{
+			fieldUpdatedAt: time.Now(),
+		},
+	}
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+
+	var updated BootstrapPlan
+	var notFound bool
+	err := m.retryUpdate(ctx, "mark bootstrap partition completed", partitionID, planID, func() error {
+		notFound = false
+		updated = BootstrapPlan{}
+		decErr := m.collection.FindOneAndUpdate(ctx, filter, update, opts).Decode(&updated)
+		if errors.Is(decErr, mongo.ErrNoDocuments) {
+			notFound = true
+			return nil
+		}
+		return decErr
+	})
+	if err != nil {
+		return false, err
+	}
+	if notFound {
+		return true, nil
+	}
+
+	if updated.Completed || (totalPartition > 0 && len(updated.CompletedPartitions) >= totalPartition) {
+		if !updated.Completed {
+			if markErr := m.MarkBootstrapPlanCompleted(ctx); markErr != nil {
+				return false, markErr
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (m *manager) MarkBootstrapPlanCompleted(ctx context.Context) error {
+	planID := m.getBootstrapPlanID()
+	filter := bson.M{fieldID: planID}
+	update := bson.M{
+		opSet: bson.M{
+			"completed":    true,
+			fieldUpdatedAt: time.Now(),
+		},
+	}
+	return m.retryUpdate(ctx, "mark bootstrap plan completed", -1, planID, func() error {
+		_, err := m.collection.UpdateOne(ctx, filter, update)
+		return err
+	})
+}
+
+func (m *manager) EnsureBootstrapPlanCompleted(ctx context.Context) error {
+	planID := m.getBootstrapPlanID()
+	filter := bson.M{fieldID: planID}
+	now := time.Now()
+	update := bson.M{
+		opSet: bson.M{
+			"completed":    true,
+			fieldUpdatedAt: now,
+		},
+		"$setOnInsert": bson.M{
+			"strategy":  "hash",
+			"createdAt": now,
+		},
+	}
+	opts := options.UpdateOne().SetUpsert(true)
+	return m.retryUpdate(ctx, "ensure bootstrap plan completed", -1, planID, func() error {
+		_, err := m.collection.UpdateOne(ctx, filter, update, opts)
+		return err
+	})
+}
+
+func (m *manager) HasActiveStreamCheckpoints(ctx context.Context) (bool, error) {
+	var doc struct {
+		ID string `bson:"_id"`
+	}
+	err := m.collection.FindOne(ctx, bson.M{"resumeToken": bson.M{"$exists": true}}).Decode(&doc)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (m *manager) retryUpdate(

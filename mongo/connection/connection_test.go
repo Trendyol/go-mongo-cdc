@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-mongo-cdc/config"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 func TestNormalizeURI(t *testing.T) {
@@ -202,5 +203,86 @@ func TestBuildTLSConfig(t *testing.T) {
 	}
 	if _, err := buildTLSConfig(config.TLSConfig{Enabled: true, CertKeyFile: badFile}); err == nil {
 		t.Error("expected error for invalid cert/key PEM")
+	}
+}
+
+func TestResolveReadPreferenceAndClientOptions(t *testing.T) {
+	tests := []struct {
+		name     string
+		conn     config.Connection
+		wantMode readpref.Mode
+		wantErr  bool
+	}{
+		{
+			name:     "default primary when unset",
+			conn:     config.Connection{URI: "mongodb://localhost:27017/?replicaSet=rs0"},
+			wantMode: readpref.PrimaryMode,
+		},
+		{
+			name:     "honors URI readPreference when config unset",
+			conn:     config.Connection{URI: "mongodb://localhost:27017/?replicaSet=rs0&readPreference=secondaryPreferred"},
+			wantMode: readpref.SecondaryPreferredMode,
+		},
+		{
+			name: "explicit config overrides URI readPreference",
+			conn: config.Connection{
+				URI:            "mongodb://localhost:27017/?replicaSet=rs0&readPreference=secondary",
+				ReadPreference: config.ReadPreferenceNearest,
+			},
+			wantMode: readpref.NearestMode,
+		},
+		{
+			name: "case-insensitive explicit config",
+			conn: config.Connection{
+				URI:            "mongodb://localhost:27017/?replicaSet=rs0",
+				ReadPreference: "PRIMARYPREFERRED",
+			},
+			wantMode: readpref.PrimaryPreferredMode,
+		},
+		{
+			name: "invalid config readPreference errors",
+			conn: config.Connection{
+				URI:            "mongodb://localhost:27017/?replicaSet=rs0",
+				ReadPreference: "bogus",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "invalid URI readPreference errors",
+			conn:    config.Connection{URI: "mongodb://localhost:27017/?readPreference=bogus"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, err := ResolveReadPreference(tc.conn)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %v", rp)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveReadPreference unexpected error: %v", err)
+			}
+			if rp.Mode() != tc.wantMode {
+				t.Errorf("mode = %v, want %v", rp.Mode(), tc.wantMode)
+			}
+		})
+	}
+
+	// Verify buildClientOptions applies explicit ReadPreference over URI readPreference.
+	opts, err := buildClientOptions(config.MongoDB{
+		Connection: config.Connection{
+			URI:            "mongodb://localhost:27017/mydb?readPreference=secondary",
+			ReadPreference: config.ReadPreferenceSecondaryPreferred,
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildClientOptions failed: %v", err)
+	}
+	if opts.ReadPreference == nil || opts.ReadPreference.Mode() != readpref.SecondaryPreferredMode {
+		t.Fatalf("client ReadPreference = %v, want SecondaryPreferred", opts.ReadPreference)
 	}
 }

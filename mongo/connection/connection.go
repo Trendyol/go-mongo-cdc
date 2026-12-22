@@ -49,6 +49,7 @@ func (m *MongoClient) Ping(ctx context.Context) error {
 type Database interface {
 	Collection(name string) Collection
 	CollectionWithReadPref(name string, rp *readpref.ReadPref) Collection
+	CollectionWithOptions(name string, opts ...options.Lister[options.CollectionOptions]) Collection
 	RunCommand(ctx context.Context, runCommand any, opts ...options.Lister[options.RunCmdOptions]) SingleResult
 }
 
@@ -56,6 +57,7 @@ type Collection interface {
 	Watch(ctx context.Context, pipeline any, opts ...options.Lister[options.ChangeStreamOptions]) (ChangeStream, error)
 	FindOne(ctx context.Context, filter any, opts ...options.Lister[options.FindOneOptions]) SingleResult
 	Find(ctx context.Context, filter any, opts ...options.Lister[options.FindOptions]) (Cursor, error)
+	Aggregate(ctx context.Context, pipeline any, opts ...options.Lister[options.AggregateOptions]) (Cursor, error)
 	InsertOne(ctx context.Context, document any, opts ...options.Lister[options.InsertOneOptions]) (InsertResult, error)
 	UpdateOne(
 		ctx context.Context,
@@ -217,6 +219,14 @@ func buildClientOptions(cfg config.MongoDB) (*options.ClientOptions, error) {
 		SetReadPreference(readpref.Primary()).
 		ApplyURI(NormalizeURI(cfg.Connection.URI))
 
+	if strings.TrimSpace(cfg.Connection.ReadPreference) != "" {
+		rp, err := ResolveReadPreference(cfg.Connection)
+		if err != nil {
+			return nil, err
+		}
+		clientOpts.SetReadPreference(rp)
+	}
+
 	if cfg.Connection.Username != "" && cfg.Connection.Password != "" {
 		var cred options.Credential
 		if clientOpts.Auth != nil {
@@ -262,6 +272,24 @@ func buildClientOptions(cfg config.MongoDB) (*options.ClientOptions, error) {
 	}
 
 	return clientOpts, nil
+}
+
+// ResolveReadPreference resolves the MongoDB read preference for data reads (bootstrap and change streams).
+// Explicit Connection.ReadPreference takes precedence over a URI readPreference parameter; when neither is set,
+// readpref.Primary() is returned.
+func ResolveReadPreference(cfg config.Connection) (*readpref.ReadPref, error) {
+	raw := strings.TrimSpace(cfg.ReadPreference)
+	if raw == "" {
+		raw = strings.TrimSpace(uriQueryParam(cfg.URI, "readPreference"))
+	}
+	if raw == "" {
+		return readpref.Primary(), nil
+	}
+	mode, err := readpref.ModeFromString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid readPreference %q: %w", raw, err)
+	}
+	return readpref.New(mode)
 }
 
 func uriQueryParam(rawURI, wantKey string) string {
@@ -323,6 +351,10 @@ func (d *mongoDatabaseImpl) CollectionWithReadPref(name string, rp *readpref.Rea
 	return &mongoCollectionImpl{coll: d.db.Collection(name, opts)}
 }
 
+func (d *mongoDatabaseImpl) CollectionWithOptions(name string, opts ...options.Lister[options.CollectionOptions]) Collection {
+	return &mongoCollectionImpl{coll: d.db.Collection(name, opts...)}
+}
+
 func (d *mongoDatabaseImpl) RunCommand(
 	ctx context.Context,
 	runCommand any,
@@ -357,6 +389,18 @@ func (c *mongoCollectionImpl) Find(
 	opts ...options.Lister[options.FindOptions],
 ) (Cursor, error) {
 	cursor, err := c.coll.Find(ctx, filter, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &mongoCursorImpl{cursor: cursor}, nil
+}
+
+func (c *mongoCollectionImpl) Aggregate(
+	ctx context.Context,
+	pipeline any,
+	opts ...options.Lister[options.AggregateOptions],
+) (Cursor, error) {
+	cursor, err := c.coll.Aggregate(ctx, pipeline, opts...)
 	if err != nil {
 		return nil, err
 	}

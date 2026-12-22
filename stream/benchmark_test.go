@@ -47,6 +47,30 @@ func (noopCheckpointManager) SaveBootstrapClusterTime(context.Context, int, bson
 	return nil
 }
 
+func (noopCheckpointManager) GetBootstrapPlan(context.Context) (*checkpoint.BootstrapPlan, error) {
+	return nil, nil
+}
+
+func (noopCheckpointManager) CreateBootstrapPlan(_ context.Context, plan checkpoint.BootstrapPlan) (*checkpoint.BootstrapPlan, error) {
+	return &plan, nil
+}
+
+func (noopCheckpointManager) MarkBootstrapPartitionCompleted(context.Context, int, int) (bool, error) {
+	return true, nil
+}
+
+func (noopCheckpointManager) MarkBootstrapPlanCompleted(context.Context) error {
+	return nil
+}
+
+func (noopCheckpointManager) EnsureBootstrapPlanCompleted(context.Context) error {
+	return nil
+}
+
+func (noopCheckpointManager) HasActiveStreamCheckpoints(context.Context) (bool, error) {
+	return false, nil
+}
+
 type rawBSONCursor struct {
 	raw       []byte
 	remaining int

@@ -1174,12 +1174,13 @@ func (m *manager) getServerTime(ctx context.Context) (time.Time, error) {
 	var resp struct {
 		LocalTime time.Time `bson:"localTime"`
 	}
+	primaryOpts := options.RunCmd().SetReadPreference(readpref.Primary())
 
-	if err := db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
+	if err := db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}, primaryOpts).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
 		return resp.LocalTime, nil
 	}
 
-	if err := db.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
+	if err := db.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}, primaryOpts).Decode(&resp); err == nil && !resp.LocalTime.IsZero() {
 		return resp.LocalTime, nil
 	}
 

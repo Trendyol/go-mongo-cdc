@@ -47,9 +47,34 @@ type updateCall struct {
 
 type fakeCollection struct {
 	connection.Collection
-	findOneFn   func(ctx context.Context, filter any) connection.SingleResult
-	updateOneFn func(ctx context.Context, filter any, update any) (connection.UpdateResult, error)
-	updates     []updateCall
+	findOneFn          func(ctx context.Context, filter any) connection.SingleResult
+	updateOneFn        func(ctx context.Context, filter any, update any) (connection.UpdateResult, error)
+	insertOneFn        func(ctx context.Context, document any) (connection.InsertResult, error)
+	findOneAndUpdateFn func(ctx context.Context, filter any, update any) connection.SingleResult
+	updates            []updateCall
+}
+
+func (f *fakeCollection) InsertOne(
+	ctx context.Context,
+	document any,
+	_ ...options.Lister[options.InsertOneOptions],
+) (connection.InsertResult, error) {
+	if f.insertOneFn != nil {
+		return f.insertOneFn(ctx, document)
+	}
+	return nil, nil
+}
+
+func (f *fakeCollection) FindOneAndUpdate(
+	ctx context.Context,
+	filter any,
+	update any,
+	_ ...options.Lister[options.FindOneAndUpdateOptions],
+) connection.SingleResult {
+	if f.findOneAndUpdateFn != nil {
+		return f.findOneAndUpdateFn(ctx, filter, update)
+	}
+	return &fakeSingleResult{err: mongo.ErrNoDocuments}
 }
 
 func (f *fakeCollection) FindOne(ctx context.Context, filter any, _ ...options.Lister[options.FindOneOptions]) connection.SingleResult {
@@ -267,5 +292,125 @@ func TestManager_BootstrapAndClearOperationsAndRetry(t *testing.T) {
 	cancel()
 	if err := mgr.ClearResumeToken(ctx, 1); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled retry error = %v, want context.Canceled", err)
+	}
+}
+
+func TestManager_BootstrapPlanLifecycleAndBSONRoundTrip(t *testing.T) {
+	// Verify BootstrapPlan preserves diverse BSON _id types bit-for-bit across BSON round-trip.
+	sampleIDs := []any{
+		bson.NewObjectID(),
+		"string-id",
+		int32(42),
+		int64(9876543210),
+		bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("0123456789abcdef")},
+		bson.D{{Key: "tenant", Value: "t1"}, {Key: "seq", Value: int32(7)}},
+	}
+	boundaries := make([]bson.RawValue, 0, len(sampleIDs))
+	for _, id := range sampleIDs {
+		typ, val, err := bson.MarshalValue(id)
+		if err != nil {
+			t.Fatalf("MarshalValue(%T): %v", id, err)
+		}
+		boundaries = append(boundaries, bson.RawValue{Type: typ, Value: val})
+	}
+
+	origPlan := BootstrapPlan{
+		Strategy:         "range",
+		StartClusterTime: bson.Timestamp{T: 1700001234, I: 5},
+		Boundaries:       boundaries,
+	}
+	rawPlan, err := bson.Marshal(origPlan)
+	if err != nil {
+		t.Fatalf("Marshal BootstrapPlan: %v", err)
+	}
+	var decodedPlan BootstrapPlan
+	if err := bson.Unmarshal(rawPlan, &decodedPlan); err != nil {
+		t.Fatalf("Unmarshal BootstrapPlan: %v", err)
+	}
+	if len(decodedPlan.Boundaries) != len(boundaries) {
+		t.Fatalf("decoded boundaries len = %d, want %d", len(decodedPlan.Boundaries), len(boundaries))
+	}
+	for i := range boundaries {
+		if decodedPlan.Boundaries[i].Type != boundaries[i].Type || !bytes.Equal(decodedPlan.Boundaries[i].Value, boundaries[i].Value) {
+			t.Errorf("boundary[%d] mismatch after round-trip: got (%v, %x), want (%v, %x)",
+				i, decodedPlan.Boundaries[i].Type, decodedPlan.Boundaries[i].Value, boundaries[i].Type, boundaries[i].Value)
+		}
+	}
+
+	// CreateBootstrapPlan handles concurrent duplicate-key insert by returning winning plan.
+	winning := BootstrapPlan{
+		ID:               "shop_orders_bootstrap_plan",
+		Strategy:         "range",
+		StartClusterTime: bson.Timestamp{T: 1700009999, I: 1},
+		Boundaries:       boundaries[:2],
+	}
+	coll := &fakeCollection{
+		insertOneFn: func(_ context.Context, _ any) (connection.InsertResult, error) {
+			return nil, mongo.WriteException{WriteErrors: []mongo.WriteError{{Code: 11000, Message: "duplicate key"}}}
+		},
+		findOneFn: func(_ context.Context, _ any) connection.SingleResult {
+			return &fakeSingleResult{doc: winning}
+		},
+	}
+	mgr, _ := newTestManager(coll)
+	gotPlan, err := mgr.CreateBootstrapPlan(context.Background(), origPlan)
+	if err != nil {
+		t.Fatalf("CreateBootstrapPlan duplicate-key race failed: %v", err)
+	}
+	if gotPlan.StartClusterTime != winning.StartClusterTime || len(gotPlan.Boundaries) != 2 {
+		t.Fatalf("expected winning plan %+v, got %+v", winning, gotPlan)
+	}
+
+	// MarkBootstrapPartitionCompleted tracks partitions and marks plan completed at threshold.
+	completedSet := map[int]bool{}
+	coll.findOneAndUpdateFn = func(_ context.Context, _ any, update any) connection.SingleResult {
+		pid := update.(bson.M)["$addToSet"].(bson.M)["completedPartitions"].(int)
+		completedSet[pid] = true
+		list := make([]int, 0, len(completedSet))
+		for p := range completedSet {
+			list = append(list, p)
+		}
+		return &fakeSingleResult{doc: BootstrapPlan{
+			ID:                  "shop_orders_bootstrap_plan",
+			Strategy:            "range",
+			CompletedPartitions: list,
+		}}
+	}
+
+	done, err := mgr.MarkBootstrapPartitionCompleted(context.Background(), 0, 2)
+	if err != nil || done {
+		t.Fatalf("partition 0 completion = (%v, %v), want (false, nil)", done, err)
+	}
+	done, err = mgr.MarkBootstrapPartitionCompleted(context.Background(), 1, 2)
+	if err != nil || !done {
+		t.Fatalf("partition 1 completion = (%v, %v), want (true, nil)", done, err)
+	}
+	if len(coll.updates) == 0 {
+		t.Fatal("expected MarkBootstrapPlanCompleted UpdateOne after final partition completed")
+	}
+
+	// EnsureBootstrapPlanCompleted upserts completed=true.
+	coll.updates = nil
+	if err := mgr.EnsureBootstrapPlanCompleted(context.Background()); err != nil {
+		t.Fatalf("EnsureBootstrapPlanCompleted failed: %v", err)
+	}
+	if len(coll.updates) != 1 || coll.updates[0].update.(bson.M)[opSet].(bson.M)["completed"] != true {
+		t.Fatalf("unexpected EnsureBootstrapPlanCompleted update: %+v", coll.updates)
+	}
+
+	// HasActiveStreamCheckpoints returns true when resumeToken exists, false on ErrNoDocuments.
+	coll.findOneFn = func(_ context.Context, _ any) connection.SingleResult {
+		return &fakeSingleResult{doc: bson.M{"_id": "shop_orders_partition_0"}}
+	}
+	hasActive, err := mgr.HasActiveStreamCheckpoints(context.Background())
+	if err != nil || !hasActive {
+		t.Fatalf("HasActiveStreamCheckpoints = (%v, %v), want (true, nil)", hasActive, err)
+	}
+	coll.findOneFn = func(_ context.Context, _ any) connection.SingleResult {
+		return &fakeSingleResult{err: mongo.ErrNoDocuments}
+	}
+	hasActive, err = mgr.HasActiveStreamCheckpoints(context.Background())
+	if err != nil || hasActive {
+		t.Fatalf("HasActiveStreamCheckpoints (empty) = (%v, %v), want (false, nil)", hasActive, err)
 	}
 }

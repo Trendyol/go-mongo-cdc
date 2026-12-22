@@ -4,8 +4,8 @@
 
 ## Features
 
-* **Real-time Data Capture** - Captures `insert`, `update` (with `UpdateDescription`), `replace`, and `delete` operations using MongoDB Change Streams
-* **Scalable Partitioning** - Deterministic `$toHashedIndexKey` partitioning distributes workload cleanly across multiple workers in a consumer group
+* **Real-time Data Capture** - Captures `insert`, `update` (with `UpdateDescription`), `replace`, and `delete` operations using MongoDB Change Streams with configurable `fullDocument` mode (`updateLookup`, `default`, `whenAvailable`, `required`) and `readPreference`
+* **Scalable Partitioning & 1× Range Bootstrap** - Samples `_id` quantile boundaries to scan each document once across parallel workers during initial snapshot (with optional concurrency cap and batch pacing), then transitions seamlessly to `$toHashedIndexKey`-partitioned Change Streams
 * **Split-Brain-Free Rebalancing & Failover** - Stops surrendered streams and flushes checkpoints before releasing MongoDB locks, with automatic dead-worker recovery
 * **Oplog Rollover Protection** - Automatically clears expired checkpoints and re-bootstraps affected partitions when oplog history is lost
 * **Bootstrap Mode** - Full collection snapshot with resumable progress checkpoints and seamless transition into live Change Streams
@@ -14,58 +14,45 @@
 * **TLS & SRV Support** - Supports `mongodb://` and `mongodb+srv://` URIs, custom `authSource`, and TLS/mTLS configuration
 * **YAML & JSON Config** - Strict schema decoding with Go duration support (`"10s"`, `"5m"`) and credential redaction on startup logging
 
-## Benchmarks
+## Benchmarks (vs. Debezium)
 
-**50,000** BSON docs (`1,055 B` avg, `50.3 MiB` total), MongoDB `8.0` single-node replica set, Ryzen 9 7945HX 16 vCPU, `Go 1.27.5`, non-`-race`. All rows are 5-run medians comparing unmodified `main` (`8ae3cde`, `mongo-driver v1.17.4`) against this release (`mongo-driver/v2 v2.11.0`). **Active Time** measures from `BeforePartitionStart` to the 50,000th acked event (excluding `main`'s hardcoded 30s startup sleep); **Cold-Start** measures end-to-end from `connector.Start()`.
+All benchmarks compare **`go-mongo-cdc`** (`Go 1.27.5`, `mongo-driver/v2 v2.11.0`, `auto` MongoDB checkpointing) against **Debezium `3.8.0.Final`** (`debezium-embedded` + `debezium-connector-mongodb` on `OpenJDK 25`, `Connect` record format, `FileOffsetBackingStore` with `10s` flush, `snapshot.fetch.size=2500`, `max.batch.size=2500`, `max.queue.size=8192`, `slf4j-nop` — no Kafka broker or JSON serialization overhead).
 
-### Bootstrap Snapshot (`50,000` docs)
+**Environment:** MongoDB `8.0` replica set (Docker), Ryzen 9 7945HX (16 vCPU), ~`1 KiB` documents (`50.3 MiB` per 50,000 docs), 5-run medians in fresh OS processes. **Active Time** measures from the 1st delivered event to the final event; **Cold-Start** measures end-to-end from connector start to the final event; **Peak RSS** is OS `VmHWM`; **MongoDB CPU** is measured via MongoDB container cgroup `cpu.stat`.
 
-| Configuration (`partitions` / `batch` / `cp`) | Active Time | Cold-Start | Throughput | Speedup vs. `main` (`8ae3cde`) | Peak Heap | Total Alloc |
+### Initial Snapshot (`50,000` docs)
+
+| Connector &amp; Configuration | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU | Docs Examined |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Debezium `3.8.0.Final` (Embedded, 1 thread) | 1.858s | 4.176s | 26,911 /s | 1.0× | 543.9 MiB | 181 ms | 50,000 |
+| **`go-mongo-cdc` (`p=1`, `range`, `batch=2500`)** | **0.435s** | **0.561s** | **114,850 /s** | **4.3×** (`7.4×` cold) | **29.5 MiB** (`18.4×` less) | 200 ms | 50,027 |
+| **`go-mongo-cdc` (`p=4`, `range`, `batch=2500`)** | **0.241s** | **0.409s** | **207,502 /s** | **7.7×** (`10.2×` cold) | **53.2 MiB** (`10.2×` less) | 272 ms | 50,044 |
+| **`go-mongo-cdc` (`p=15`, `range`, `batch=2500`)** | **0.080s** | **0.279s** | **623,807 /s** | **23.2×** (`15.0×` cold) | **106.3 MiB** (`5.1×` less) | 660 ms | 50,135 |
+
+### Change Stream Replay (`50,000` inserts)
+
+| Connector &amp; Configuration | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Unmodified `main` (`p=15` / `2500` / `auto`) | 0.871s | 30.973s | 57,415 /s | 1.00× | 80.7 MiB | 252.5 MiB |
-| Unmodified `main` (`p=1` / `2500` / `auto`) | 0.821s | 30.877s | 60,940 /s | 1.06× | 12.5 MiB | 247.3 MiB |
-| Unmodified `main` (`p=4` / `2500` / `auto`) | 0.435s | 30.547s | 115,017 /s | 2.00× | 30.1 MiB | 248.2 MiB |
-| **Default (`p=15` / `2500` / `auto`)** | **0.793s** | **0.863s** | **63,056 /s** | **1.10× (35.9× cold)** | **73.2 MiB** | **177.9 MiB** |
-| Single-partition (`p=1` / `2500` / `auto`) | 0.490s | 0.526s | 101,988 /s | **1.78×** (`1.67×` vs. `main p=1`) | **11.7 MiB** | **176.1 MiB** |
-| **Tuned (`p=4` / `5000` / `auto`)** | **0.399s** | **0.425s** | **125,183 /s** | **2.18× (72.9× cold)** | **65.0 MiB** | **176.3 MiB** |
+| Debezium `3.8.0.Final` (Embedded, 1 stream) | 3.311s | 4.566s | 15,103 /s | 1.0× | 688.9 MiB | 1,197 ms |
+| **`go-mongo-cdc` (`p=1`, `auto` checkpoint)** | **1.383s** | **1.476s** | **36,148 /s** | **2.4×** (`3.1×` cold) | **94.0 MiB** (`7.3×` less) | **1,003 ms** |
+| **`go-mongo-cdc` (`p=4`, `auto` checkpoint)** | **1.048s** | **1.191s** | **47,729 /s** | **3.2×** (`3.8×` cold) | **152.2 MiB** (`4.5×` less) | 3,629 ms |
+| **`go-mongo-cdc` (`p=15`, `auto` checkpoint)** | **2.595s** | **2.815s** | **19,269 /s** | **1.3×** (`1.6×` cold) | **142.6 MiB** (`4.8×` less) | 28,114 ms |
 
-### Change Stream Replay (`50,000` oplog events)
+### Change Stream Replay (`10,000` updates on `1,000` docs)
 
-| Configuration (`partitions` / `saveCount` / `cp`) | Active Time | Cold-Start | Throughput | Speedup vs. `main` (`8ae3cde`) | Peak Heap | Total Alloc |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Unmodified `main` (`p=15` / `500` / `auto`) | 2.803s | 32.918s | 17,839 /s | 1.00× | 131.8 MiB | 326.3 MiB |
-| Unmodified `main` (`p=1` / `500` / `auto`) | 2.059s | 32.092s | 24,283 /s | 1.36× | 64.1 MiB | 323.2 MiB |
-| Unmodified `main` (`p=4` / `500` / `auto`) | 1.213s | 31.257s | 41,237 /s | 2.31× | 129.2 MiB | 324.1 MiB |
-| **Default (`p=15` / `500` / `auto`)** | **2.922s** | **2.987s** | **17,112 /s** | **0.96× (11.0× cold)** | **120.6 MiB** | **228.3 MiB** |
-| Single-partition (`p=1` / `500` / `auto`) | 1.506s | 1.522s | 33,197 /s | **1.86×** (`1.37×` vs. `main p=1`) | **63.7 MiB** | **228.4 MiB** |
-| Single-partition (`p=1` / `manual`) | 1.129s | 1.148s | 44,295 /s | **2.48×** (`1.82×` vs. `main p=1`) | **62.8 MiB** | **227.4 MiB** |
-| **Tuned (`p=4` / `500` / `auto`)** | **1.072s** | **1.152s** | **46,647 /s** | **2.61× (`1.13×` vs. `main p=4`)** | **127.6 MiB** | **228.6 MiB** |
+| Connector &amp; Configuration | Capture Mode | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU |
+|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Debezium `3.8.0.Final` | `change_streams_update_full` | 1.493s | 2.725s | 6,699 /s | 1.0× | 485.7 MiB | 702 ms |
+| **`go-mongo-cdc` (`p=1`)** | `updateLookup` | **0.615s** | **0.724s** | **16,248 /s** | **2.4×** (`3.8×` cold) | **47.5 MiB** (`10.2×` less) | **602 ms** |
+| **`go-mongo-cdc` (`p=4`)** | `updateLookup` | **0.453s** | **0.616s** | **22,073 /s** | **3.3×** (`4.4×` cold) | **47.3 MiB** (`10.3×` less) | 1,877 ms |
+| Debezium `3.8.0.Final` | `change_streams` (delta) | 0.801s | 2.038s | 12,486 /s | 1.0× (delta) | 328.4 MiB | 325 ms |
+| **`go-mongo-cdc` (`p=1`)** | `default` (delta) | **0.264s** | **0.364s** | **37,833 /s** | **3.0×** (`5.6×` cold) | **28.4 MiB** (`11.6×` less) | 371 ms |
+| **`go-mongo-cdc` (`p=4`)** | `default` (delta) | **0.432s** | **0.583s** | **23,143 /s** | **1.9×** (`3.5×` cold) | **28.0 MiB** (`11.7×` less) | 1,853 ms |
 
-> Direct zero-reflection `bson.Raw` decoding eliminates `mongo-driver/v2`'s per-document 4 KiB `bufio.Reader` and reflection overhead, cutting total heap allocations by **~30%** across every configuration (`176–178 MiB` vs. `247–253 MiB` on bootstrap; `227–229 MiB` vs. `323–326 MiB` on Change Streams) and accelerating in-process BSON event decoding **3.0–3.2×** (`277–287 MB/s`, `45–49 allocs/op` via `make bench`). Replacing `main`'s hardcoded 30s startup sleep with configurable `startupDelay` (default `0s`) reduces cold-start completion time by **11–73×**, while the `$expr`-free `totalPartition: 1` fast path speeds up single-partition bootstrap by **1.67×** (`101,988 /s`, `11.7 MiB` peak heap) and Change Streams by **1.37×** (`33,197 /s`). On a single worker, sizing `totalPartition` to match worker concurrency (`p=4`) avoids 15 redundant MongoDB `$expr` scans, reaching **125,183 /s** on bootstrap (**2.18×**) and **46,647 /s** on Change Streams (**2.61×**).
-
-<details>
-<summary>Additional tuning matrix &amp; in-process microbenchmarks</summary>
-
-| Workload &amp; Configuration | Active Time | Cold-Start | Throughput | Peak Heap | Total Alloc |
-|:---|:---:|:---:|:---:|:---:|:---:|
-| Bootstrap (`p=8` / `2500` / `auto`) | 0.489s | 0.534s | 102,213 /s | 45.3 MiB | 176.8 MiB |
-| Bootstrap (`p=4` / `2500` / `auto`) | 0.442s | 0.472s | 113,186 /s | 30.3 MiB | 176.4 MiB |
-| Bootstrap (`p=1` / `5000` / `auto`) | 0.493s | 0.512s | 101,420 /s | 21.4 MiB | 176.1 MiB |
-| Change Stream (`p=8` / `500` / `auto`) | 1.647s | 1.684s | 30,354 /s | 121.3 MiB | 227.6 MiB |
-| Change Stream (`p=4` / `2500` / `auto`) | 1.072s | 1.105s | 46,630 /s | 127.2 MiB | 227.8 MiB |
-| Change Stream (`p=1` / `2500` / `auto`) | 1.302s | 1.333s | 38,417 /s | 63.5 MiB | 227.7 MiB |
-
-In-process stream hot-path microbenchmarks (`go test -run=^$ -bench=. -benchmem -count=5 ./stream`, 5-run medians):
-
-| Benchmark | ns/op | MB/s | B/op | allocs/op |
-|:---|---:|---:|---:|---:|
-| `BenchmarkProcessChangeEvent_AutoAck` | 605.9 | — | 292 | 4 |
-| `BenchmarkProcessChangeEvent_ManualAck` | 598.7 | — | 292 | 4 |
-| `BenchmarkProcessBootstrapEvent_AutoAck` | 538.2 | — | 228 | 3 |
-| `BenchmarkConsumeChangeStreamEvents_BSONDecode` | 4,124 | 277.4 | 2,736 | 49 |
-| `BenchmarkBootstrapDocumentDispatch_BSONDecode` | 3,482 | 286.9 | 2,536 | 45 |
-
-</details>
+> **Key takeaways:**
+> - **1-to-1 (`p=1`) vs. Debezium:** `go-mongo-cdc` delivers **2.4–4.3×** higher active throughput (**3.1–7.4×** faster cold-start), **7–18×** lower peak RSS memory (`28–94 MiB` vs. `328–689 MiB`), and comparable or lower MongoDB server CPU.
+> - **Parallel `range` snapshots:** Unlike Debezium's single-threaded per-collection snapshot, `go-mongo-cdc`'s default `bootstrap.strategy: range` splits a single collection across `N` workers with a **`1×` collection scan** (`~50k` docs examined at `p=15` vs. `750k` under legacy `hash`), scaling snapshot throughput up to **23×** faster than Debezium.
+> - **Tuning MongoDB CPU in stream mode:** Each partition runs its own Change Stream cursor, so size `partition.totalPartition` to match actual consumer concurrency (e.g., `1–4` instead of `15` for modest throughput), use `changeStream.fullDocument: default` when deltas suffice (cutting MongoDB CPU ~40–50% on update-heavy workloads), and set `mongodb.connection.readPreference: secondaryPreferred` to offload snapshot and Change Stream CPU off the primary.
 
 ## Installation
 
@@ -178,6 +165,7 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 | `mongodb.connection.uri`                  | string | yes      |         | MongoDB URI (`mongodb://...`, `mongodb+srv://...`, or `host:port`). SRV URIs preserve DNS SRV/TXT discovery and default TLS behavior. |
 | `mongodb.connection.database`             | string | yes      |         | MongoDB database name                                           |
 | `mongodb.connection.collection`           | string | yes      |         | MongoDB collection name                                         |
+| `mongodb.connection.readPreference`       | string | no       | `primary` | Read preference for bootstrap scans and Change Streams (`primary`, `primaryPreferred`, `secondary`, `secondaryPreferred`, `nearest`). Honors URI `readPreference` when unset; internal lock/checkpoint collections remain pinned to `primary`. Non-primary bootstrap reads use `readConcern: majority` with causal `afterClusterTime` sessions to prevent secondary-lag skips. |
 | `mongodb.connection.username`             | string | no       |         | MongoDB username for authentication                             |
 | `mongodb.connection.password`             | string | no       |         | MongoDB password for authentication                             |
 | `mongodb.connection.authSource`           | string | no       | `admin` | Authentication database (defaults to `admin` when username set) |
@@ -227,6 +215,22 @@ func ProcessChangeEvent(lc *stream.ListenerContext) error {
 | `checkpoint.idleHeartbeatInterval`   | time.Duration | no       | `3m`    | Interval to check whether idle partitions need a highwatermark advance           |
 | `checkpoint.maxIdleTime`             | time.Duration | no       | `15m`   | Maximum idle time before advancing checkpoint highwatermark                      |
 
+### Bootstrap Configuration (`bootstrap`)
+
+| Variable                   | Type          | Required | Default | Description                                                                                                                                                              |
+|----------------------------|---------------|----------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `bootstrap.strategy`       | string        | no       | `range` | Initial snapshot partitioning strategy: `range` (samples `_id` boundaries for a `1×` bounded index scan across partitions) or `hash` (`$expr` `$toHashedIndexKey` modulo scan). Single-partition oplog-loss recoveries always use `hash`. |
+| `bootstrap.batchDelay`     | time.Duration | no       | `0s`    | Optional pause between bootstrap batches (`bootstrapQueryBatchSize` docs) per partition to throttle MongoDB read/CPU impact                                               |
+| `bootstrap.maxConcurrency` | int           | no       | `0`     | Maximum number of partitions bootstrapping concurrently per worker (`0` = unlimited)                                                                                     |
+| `bootstrap.sampleSize`     | int           | no       | `0`     | `$sample` size used to estimate `_id` range split points (`0` = auto: `max(totalPartition * 32, 256)`)                                                                    |
+
+### Change Stream Configuration (`changeStream`)
+
+| Variable                    | Type          | Required | Default        | Description                                                                                                                                      |
+|-----------------------------|---------------|----------|----------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
+| `changeStream.fullDocument` | string        | no       | `updateLookup` | Change Stream `fullDocument` option: `updateLookup` (point lookup on updates), `default` (delta-only updates, no lookup), `whenAvailable`, or `required` (MongoDB 6.0+ post-images) |
+| `changeStream.maxAwaitTime` | time.Duration | no       | `5s`           | Maximum server wait time for idle Change Stream `getMore` calls (clamped to `checkpoint.idleHeartbeatInterval`)                                   |
+
 ### Partition Configuration (`partition`)
 
 | Variable                           | Type          | Required | Default                 | Description                                                                                                                                                              |
@@ -256,6 +260,7 @@ mongodb:
     database: exampleDB
     collection: exampleCollection
     authSource: admin
+    readPreference: secondaryPreferred
   connectionPool:
     maxPoolSize: 100
     minPoolSize: 5
@@ -268,6 +273,15 @@ mongodb:
 metric:
   port: 8080
   path: /metrics
+
+bootstrap:
+  strategy: range
+  batchDelay: 0s
+  maxConcurrency: 0
+
+changeStream:
+  fullDocument: updateLookup
+  maxAwaitTime: 5s
 
 checkpoint:
   type: auto

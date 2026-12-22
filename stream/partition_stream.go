@@ -22,6 +22,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
@@ -62,6 +63,10 @@ type partitionStream struct {
 	changeStreamCollection connection.Collection
 	client                 connection.Client
 	partitionManager       partition.Manager
+	streamReadPref         *readpref.ReadPref
+	bootstrapPlan          *checkpoint.BootstrapPlan
+	bootstrapSem           chan struct{}
+	rangeBarrierCh         chan struct{}
 	activeStreams          map[int]*streamWorker
 	listener               ListenerFunc
 	eventHandler           models.EventHandler
@@ -73,6 +78,9 @@ type partitionStream struct {
 	ctxMu                  sync.Mutex
 	streamsMutex           sync.RWMutex
 	eventHandlerMutex      sync.RWMutex
+	bootstrapPlanMu        sync.Mutex
+	rangeBarrierMu         sync.Mutex
+	rangeBarrierDone       bool
 	stopped                bool
 }
 
@@ -122,10 +130,29 @@ func NewPartitionStream(
 	workerID string,
 ) PartitionStream {
 	database := client.Database(cfg.MongoDB.Connection.Database)
-	// Pin both bootstrap reads and change streams to Primary so pre-bootstrap clusterTime and
-	// document scans execute against a consistent primary timeline without secondary lag.
-	collection := database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, readpref.Primary())
-	changeStreamCollection := database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, readpref.Primary())
+	streamReadPref, err := connection.ResolveReadPreference(cfg.MongoDB.Connection)
+	if err != nil {
+		logger.Log.Warn("Invalid readPreference %q, falling back to primary: %v", cfg.MongoDB.Connection.ReadPreference, err)
+		streamReadPref = readpref.Primary()
+	}
+
+	var collection connection.Collection
+	if streamReadPref.Mode() != readpref.PrimaryMode {
+		// Use majority read concern alongside causal afterClusterTime sessions on non-primary reads
+		// so bootstrap snapshots never lag behind the pre-scan clusterTime.
+		collection = database.CollectionWithOptions(
+			cfg.MongoDB.Connection.Collection,
+			options.Collection().SetReadPreference(streamReadPref).SetReadConcern(readconcern.Majority()),
+		)
+	} else {
+		collection = database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, readpref.Primary())
+	}
+	changeStreamCollection := database.CollectionWithReadPref(cfg.MongoDB.Connection.Collection, streamReadPref)
+
+	var bootstrapSem chan struct{}
+	if cfg.Bootstrap.MaxConcurrency > 0 {
+		bootstrapSem = make(chan struct{}, cfg.Bootstrap.MaxConcurrency)
+	}
 
 	partitionManager := partition.NewManager(workerID, client, cfg.MongoDB.Connection.Database, cfg.Partition)
 	checkpointManager := checkpoint.NewManager(
@@ -143,6 +170,9 @@ func NewPartitionStream(
 		eventHandler:           models.DefaultEventHandler,
 		collection:             collection,
 		changeStreamCollection: changeStreamCollection,
+		streamReadPref:         streamReadPref,
+		bootstrapSem:           bootstrapSem,
+		rangeBarrierCh:         make(chan struct{}),
 		database:               database,
 		workerID:               workerID,
 		partitionManager:       partitionManager,
@@ -199,8 +229,9 @@ func (ps *partitionStream) Start(ctx context.Context) error {
 
 func (ps *partitionStream) ensureReplicaSetOrSharded(ctx context.Context) error {
 	var resp bson.M
-	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&resp); err != nil {
-		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&resp); fallbackErr != nil {
+	primaryOpts := options.RunCmd().SetReadPreference(readpref.Primary())
+	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}, primaryOpts).Decode(&resp); err != nil {
+		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}, primaryOpts).Decode(&resp); fallbackErr != nil {
 			return err
 		}
 	}
@@ -542,7 +573,19 @@ func (ps *partitionStream) managePartitionWorkerLifecycle(worker *streamWorker) 
 					worker.partitionID, clearBootErr)
 			}
 
-			if clearTokErr != nil || clearBootErr != nil {
+			// Single-partition oplog recovery must re-bootstrap only this worker's hash partition
+			// rather than re-entering an initial cluster-wide range bootstrap barrier.
+			planCtx, planCancel := context.WithTimeout(context.Background(), ps.cfg.Checkpoint.TokenSaveTimeout)
+			planErr := ps.checkpointManager.EnsureBootstrapPlanCompleted(planCtx)
+			planCancel()
+			if planErr != nil {
+				logger.Log.Error("Failed to mark bootstrap plan completed during oplog recovery - partitionId: %d, error: %v",
+					worker.partitionID, planErr)
+			} else {
+				ps.markLocalRangeBarrierCompleted()
+			}
+
+			if clearTokErr != nil || clearBootErr != nil || planErr != nil {
 				if sleepErr := b.Sleep(worker.ctx); sleepErr != nil {
 					return
 				}
@@ -633,8 +676,9 @@ func (ps *partitionStream) fetchCurrentDbOperationTime(ctx context.Context) (*bs
 		} `bson:"$clusterTime"`
 	}
 
-	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&resp); err != nil {
-		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&resp); fallbackErr != nil {
+	primaryOpts := options.RunCmd().SetReadPreference(readpref.Primary())
+	if err := ps.database.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}, primaryOpts).Decode(&resp); err != nil {
+		if fallbackErr := ps.database.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}, primaryOpts).Decode(&resp); fallbackErr != nil {
 			return nil, err
 		}
 	}
@@ -708,6 +752,12 @@ func (ps *partitionStream) startAndManageChangeStream(
 	startAtOperationTime *bson.Timestamp,
 	onProgress func(),
 ) error {
+	if len(resumeToken) == 0 {
+		if err := ps.waitForRangeBootstrapBarrierIfNeeded(worker.ctx, worker.partitionID); err != nil {
+			return err
+		}
+	}
+
 	if !ps.partitionManager.VerifyPartitionOwnership(worker.ctx, worker.partitionID) {
 		logger.Log.Warn("Partition ownership verification failed before change stream - partitionId: %d", worker.partitionID)
 		return fmt.Errorf("partition %d not owned by this worker before change stream", worker.partitionID)
@@ -806,12 +856,15 @@ func (ps *partitionStream) buildChangeStreamOptions(
 	resumeToken []byte,
 	startAtOperationTime *bson.Timestamp,
 ) *options.ChangeStreamOptionsBuilder {
-	maxAwait := min(time.Second, ps.cfg.Checkpoint.IdleHeartbeatInterval)
+	maxAwait := ps.cfg.ChangeStream.MaxAwaitTime
 	if maxAwait <= 0 {
-		maxAwait = time.Second
+		maxAwait = config.DefaultChangeStreamMaxAwaitTime
+	}
+	if ps.cfg.Checkpoint.IdleHeartbeatInterval > 0 && ps.cfg.Checkpoint.IdleHeartbeatInterval < maxAwait {
+		maxAwait = ps.cfg.Checkpoint.IdleHeartbeatInterval
 	}
 	opts := options.ChangeStream().
-		SetFullDocument(options.UpdateLookup).
+		SetFullDocument(resolveFullDocumentOption(ps.cfg.ChangeStream.FullDocument)).
 		SetMaxAwaitTime(maxAwait)
 
 	if len(resumeToken) > 0 {
@@ -823,6 +876,23 @@ func (ps *partitionStream) buildChangeStreamOptions(
 	}
 
 	return opts
+}
+
+func resolveFullDocumentOption(mode string) options.FullDocument {
+	normalized, ok := config.NormalizeFullDocument(mode)
+	if !ok {
+		return options.UpdateLookup
+	}
+	switch normalized {
+	case config.FullDocumentDefault:
+		return options.Default
+	case config.FullDocumentWhenAvailable:
+		return options.WhenAvailable
+	case config.FullDocumentRequired:
+		return options.Required
+	default:
+		return options.UpdateLookup
+	}
 }
 
 func (ps *partitionStream) buildPartitionedChangeStreamPipeline(partitionID int) mongo.Pipeline {

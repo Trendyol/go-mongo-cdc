@@ -22,16 +22,34 @@ const (
 	CheckpointTypeAuto   = "auto"
 	CheckpointTypeManual = "manual"
 
+	ReadPreferencePrimary            = "primary"
+	ReadPreferencePrimaryPreferred   = "primaryPreferred"
+	ReadPreferenceSecondary          = "secondary"
+	ReadPreferenceSecondaryPreferred = "secondaryPreferred"
+	ReadPreferenceNearest            = "nearest"
+
+	BootstrapStrategyRange = "range"
+	BootstrapStrategyHash  = "hash"
+
+	FullDocumentDefault       = "default"
+	FullDocumentUpdateLookup  = "updateLookup"
+	FullDocumentWhenAvailable = "whenAvailable"
+	FullDocumentRequired      = "required"
+
+	DefaultChangeStreamMaxAwaitTime = 5 * time.Second
+
 	maxConfigFileBytes = 10 << 20 // 10 MiB
 )
 
 type Config struct {
-	Partition               PartitionConfig  `json:"partition" yaml:"partition"`
-	Logger                  LoggerConfig     `json:"logger" yaml:"logger"`
-	MongoDB                 MongoDB          `json:"mongodb" yaml:"mongodb"`
-	Checkpoint              CheckpointConfig `json:"checkpoint" yaml:"checkpoint"`
-	Metric                  MetricConfig     `json:"metric" yaml:"metric"`
-	GracefulShutdownTimeout time.Duration    `json:"gracefulShutdownTimeout" yaml:"gracefulShutdownTimeout"`
+	Partition               PartitionConfig    `json:"partition" yaml:"partition"`
+	Logger                  LoggerConfig       `json:"logger" yaml:"logger"`
+	MongoDB                 MongoDB            `json:"mongodb" yaml:"mongodb"`
+	Checkpoint              CheckpointConfig   `json:"checkpoint" yaml:"checkpoint"`
+	Bootstrap               BootstrapConfig    `json:"bootstrap" yaml:"bootstrap"`
+	ChangeStream            ChangeStreamConfig `json:"changeStream" yaml:"changeStream"`
+	Metric                  MetricConfig       `json:"metric" yaml:"metric"`
+	GracefulShutdownTimeout time.Duration      `json:"gracefulShutdownTimeout" yaml:"gracefulShutdownTimeout"`
 }
 
 type MongoDB struct {
@@ -48,13 +66,14 @@ type TLSConfig struct {
 }
 
 type Connection struct {
-	URI        string    `json:"uri" yaml:"uri"`
-	Username   string    `json:"username" yaml:"username"`
-	Password   string    `json:"password" yaml:"password"`
-	AuthSource string    `json:"authSource" yaml:"authSource"`
-	Database   string    `json:"database" yaml:"database"`
-	Collection string    `json:"collection" yaml:"collection"`
-	TLS        TLSConfig `json:"tls" yaml:"tls"`
+	URI            string    `json:"uri" yaml:"uri"`
+	Username       string    `json:"username" yaml:"username"`
+	Password       string    `json:"password" yaml:"password"`
+	AuthSource     string    `json:"authSource" yaml:"authSource"`
+	Database       string    `json:"database" yaml:"database"`
+	Collection     string    `json:"collection" yaml:"collection"`
+	ReadPreference string    `json:"readPreference" yaml:"readPreference"`
+	TLS            TLSConfig `json:"tls" yaml:"tls"`
 }
 
 type ConnectionPool struct {
@@ -92,6 +111,18 @@ type CheckpointConfig struct {
 	MaxIdleTime             time.Duration `json:"maxIdleTime" yaml:"maxIdleTime"`
 }
 
+type BootstrapConfig struct {
+	Strategy       string        `json:"strategy" yaml:"strategy"`
+	BatchDelay     time.Duration `json:"batchDelay" yaml:"batchDelay"`
+	MaxConcurrency int           `json:"maxConcurrency" yaml:"maxConcurrency"`
+	SampleSize     int           `json:"sampleSize" yaml:"sampleSize"`
+}
+
+type ChangeStreamConfig struct {
+	FullDocument string        `json:"fullDocument" yaml:"fullDocument"`
+	MaxAwaitTime time.Duration `json:"maxAwaitTime" yaml:"maxAwaitTime"`
+}
+
 type PartitionConfig struct {
 	WorkersCollection      string        `json:"workersCollection" yaml:"workersCollection"`
 	PartitionsCollection   string        `json:"partitionsCollection" yaml:"partitionsCollection"`
@@ -107,11 +138,16 @@ func (c *Config) SetDefault() {
 	c.setDefaultMongo()
 	c.setDefaultMetricAndLogger()
 	c.setDefaultCheckpoint()
+	c.setDefaultBootstrap()
+	c.setDefaultChangeStream()
 	c.setDefaultPartition()
 	c.setDefaultGracefulShutdown()
 }
 
 func (c *Config) setDefaultMongo() {
+	if normalized, ok := NormalizeReadPreference(c.MongoDB.Connection.ReadPreference); ok {
+		c.MongoDB.Connection.ReadPreference = normalized
+	}
 	lowerURI := strings.ToLower(strings.TrimSpace(c.MongoDB.Connection.URI))
 	if c.MongoDB.Connection.AuthSource == "" &&
 		c.MongoDB.Connection.Username != "" &&
@@ -187,6 +223,25 @@ func (c *Config) setDefaultCheckpoint() {
 	}
 }
 
+func (c *Config) setDefaultBootstrap() {
+	if strings.TrimSpace(c.Bootstrap.Strategy) == "" {
+		c.Bootstrap.Strategy = BootstrapStrategyRange
+	} else {
+		c.Bootstrap.Strategy = strings.ToLower(strings.TrimSpace(c.Bootstrap.Strategy))
+	}
+}
+
+func (c *Config) setDefaultChangeStream() {
+	if strings.TrimSpace(c.ChangeStream.FullDocument) == "" {
+		c.ChangeStream.FullDocument = FullDocumentUpdateLookup
+	} else if normalized, ok := NormalizeFullDocument(c.ChangeStream.FullDocument); ok {
+		c.ChangeStream.FullDocument = normalized
+	}
+	if c.ChangeStream.MaxAwaitTime == 0 {
+		c.ChangeStream.MaxAwaitTime = DefaultChangeStreamMaxAwaitTime
+	}
+}
+
 func (c *Config) setDefaultPartition() {
 	if c.Partition.HeartbeatInterval == 0 {
 		c.Partition.HeartbeatInterval = 10 * time.Second
@@ -223,6 +278,12 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Checkpoint.Validate(); err != nil {
 		return fmt.Errorf("checkpoint config validation failed: %w", err)
+	}
+	if err := c.Bootstrap.Validate(); err != nil {
+		return fmt.Errorf("bootstrap config validation failed: %w", err)
+	}
+	if err := c.ChangeStream.Validate(); err != nil {
+		return fmt.Errorf("changeStream config validation failed: %w", err)
 	}
 	if err := c.Metric.Validate(); err != nil {
 		return fmt.Errorf("metric config validation failed: %w", err)
@@ -262,7 +323,54 @@ func (c *Connection) Validate() error {
 	if (!isEmpty(c.Username) && isEmpty(c.Password)) || (isEmpty(c.Username) && !isEmpty(c.Password)) {
 		return errors.New("username and password must be provided together")
 	}
+	if !isEmpty(c.ReadPreference) {
+		if _, ok := NormalizeReadPreference(c.ReadPreference); !ok {
+			return fmt.Errorf(
+				"invalid readPreference %q (must be %q, %q, %q, %q, or %q)",
+				c.ReadPreference,
+				ReadPreferencePrimary,
+				ReadPreferencePrimaryPreferred,
+				ReadPreferenceSecondary,
+				ReadPreferenceSecondaryPreferred,
+				ReadPreferenceNearest,
+			)
+		}
+	}
 	return nil
+}
+
+// NormalizeReadPreference canonicalizes a MongoDB read preference mode name (case-insensitively).
+func NormalizeReadPreference(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "primary":
+		return ReadPreferencePrimary, true
+	case "primarypreferred":
+		return ReadPreferencePrimaryPreferred, true
+	case "secondary":
+		return ReadPreferenceSecondary, true
+	case "secondarypreferred":
+		return ReadPreferenceSecondaryPreferred, true
+	case "nearest":
+		return ReadPreferenceNearest, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeFullDocument canonicalizes a MongoDB change stream fullDocument mode name (case-insensitively).
+func NormalizeFullDocument(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "default":
+		return FullDocumentDefault, true
+	case "updatelookup":
+		return FullDocumentUpdateLookup, true
+	case "whenavailable":
+		return FullDocumentWhenAvailable, true
+	case "required":
+		return FullDocumentRequired, true
+	default:
+		return "", false
+	}
 }
 
 func (cp *ConnectionPool) Validate() error {
@@ -350,6 +458,41 @@ func (cc *CheckpointConfig) Validate() error {
 	}
 	if cc.MaxIdleTime <= 0 {
 		return fmt.Errorf("maxIdleTime must be positive, got %v", cc.MaxIdleTime)
+	}
+	return nil
+}
+
+func (bc *BootstrapConfig) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(bc.Strategy)) {
+	case BootstrapStrategyRange, BootstrapStrategyHash:
+	default:
+		return fmt.Errorf("invalid bootstrap strategy %q (must be %q or %q)", bc.Strategy, BootstrapStrategyRange, BootstrapStrategyHash)
+	}
+	if bc.BatchDelay < 0 {
+		return fmt.Errorf("batchDelay cannot be negative, got %v", bc.BatchDelay)
+	}
+	if bc.MaxConcurrency < 0 {
+		return fmt.Errorf("maxConcurrency cannot be negative, got %d", bc.MaxConcurrency)
+	}
+	if bc.SampleSize < 0 {
+		return fmt.Errorf("sampleSize cannot be negative, got %d", bc.SampleSize)
+	}
+	return nil
+}
+
+func (cs *ChangeStreamConfig) Validate() error {
+	if _, ok := NormalizeFullDocument(cs.FullDocument); !ok {
+		return fmt.Errorf(
+			"invalid fullDocument %q (must be %q, %q, %q, or %q)",
+			cs.FullDocument,
+			FullDocumentDefault,
+			FullDocumentUpdateLookup,
+			FullDocumentWhenAvailable,
+			FullDocumentRequired,
+		)
+	}
+	if cs.MaxAwaitTime <= 0 {
+		return fmt.Errorf("maxAwaitTime must be positive, got %v", cs.MaxAwaitTime)
 	}
 	return nil
 }
@@ -522,6 +665,8 @@ var durationConfigKeys = map[string]struct{}{
 	"workerTimeout":           {},
 	"rebalanceCheckInterval":  {},
 	"startupDelay":            {},
+	"batchDelay":              {},
+	"maxAwaitTime":            {},
 }
 
 func normalizeDurationScalars(node *yaml.Node) {
