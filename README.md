@@ -17,43 +17,43 @@
 
 ## Benchmarks (vs. Debezium)
 
-All benchmarks compare **`go-mongo-cdc`** (`Go 1.27.5`, `mongo-driver/v2 v2.11.0`, `auto` MongoDB checkpointing) against **Debezium `3.8.0.Final`** (`debezium-embedded` + `debezium-connector-mongodb` on `OpenJDK 25`, `Connect` record format, `FileOffsetBackingStore` with `10s` flush, `snapshot.fetch.size=2500`, `max.batch.size=2500`, `max.queue.size=8192`, `slf4j-nop` — no Kafka broker or JSON serialization overhead).
+All benchmarks compare **`go-mongo-cdc`** (`Go 1.27.5`, `mongo-driver/v2 v2.11.0`, dynamic 1-stream-per-pod membership, `auto` MongoDB checkpointing) against **Debezium `3.8.0.Final`** (`debezium-embedded` + `debezium-connector-mongodb` on `OpenJDK 25`, `Connect` record format, `FileOffsetBackingStore` with `10s` flush, `snapshot.fetch.size=2500`, `max.batch.size=2500`, `max.queue.size=8192`, `slf4j-nop` — no Kafka broker or JSON serialization overhead).
 
-**Environment:** MongoDB `8.0` replica set (Docker), Ryzen 9 7945HX (16 vCPU), ~`1 KiB` documents (`50.3 MiB` per 50,000 docs), 5-run medians in fresh OS processes. **Active Time** measures from the 1st delivered event to the final event; **Cold-Start** measures end-to-end from connector start to the final event; **Peak RSS** is OS `VmHWM`; **MongoDB CPU** is measured via MongoDB container cgroup `cpu.stat`.
+**Environment:** MongoDB `8.0.40` replica set (Docker), Ryzen 9 7945HX (16 vCPU), ~`1 KiB` documents (`50.3 MiB` per 50,000 docs), 5-run medians in fresh OS processes (`4 pods` runs 4 separate OS processes in the same consumer group; Change Stream 4-pod runs use `startupDelay: 250ms`, included in Cold-Start). **Active Time** measures from the 1st delivered event to the final event; **Cold-Start** measures end-to-end from process launch to the final event; **Peak RSS** is OS `VmHWM` (sum across pods for multi-pod runs); **MongoDB CPU** is measured via MongoDB container cgroup `cpu.stat`.
 
-### Initial Snapshot (`50,000` docs)
+### Initial Snapshot (`50,000` docs, `batch=2500`)
 
 | Connector &amp; Configuration | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU | Docs Examined |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Debezium `3.8.0.Final` (Embedded, 1 thread) | 1.858s | 4.176s | 26,911 /s | 1.0× | 543.9 MiB | 181 ms | 50,000 |
-| **`go-mongo-cdc` (`p=1`, `range`, `batch=2500`)** | **0.435s** | **0.561s** | **114,850 /s** | **4.3×** (`7.4×` cold) | **29.5 MiB** (`18.4×` less) | 200 ms | 50,027 |
-| **`go-mongo-cdc` (`p=4`, `range`, `batch=2500`)** | **0.241s** | **0.409s** | **207,502 /s** | **7.7×** (`10.2×` cold) | **53.2 MiB** (`10.2×` less) | 272 ms | 50,044 |
-| **`go-mongo-cdc` (`p=15`, `range`, `batch=2500`)** | **0.080s** | **0.279s** | **623,807 /s** | **23.2×** (`15.0×` cold) | **106.3 MiB** (`5.1×` less) | 660 ms | 50,135 |
+| Debezium `3.8.0.Final` (Embedded, 1 thread) | 1.856s | 4.044s | 26,947 /s | 1.0× | 532.0 MiB | 175 ms | 50,000 |
+| **`go-mongo-cdc` (`1` pod, `chunks=1`, `maxConcurrency=1`)** | **0.379s** | **0.440s** | **132,021 /s** | **4.9×** (`9.2×` cold) | **29.0 MiB** (`18.3×` less) | 180 ms | 50,024 |
+| **`go-mongo-cdc` (`1` pod, default `chunks=16`, `maxConcurrency=4`)** | **0.153s** | **0.344s** | **326,832 /s** | **12.1×** (`11.8×` cold) | **40.6 MiB** (`13.1×` less) | 255 ms | 50,409 |
+| **`go-mongo-cdc` (`1` pod, `chunks=16`, `maxConcurrency=16`)** | **0.090s** | **0.210s** | **558,061 /s** | **20.7×** (`19.3×` cold) | **105.2 MiB** (`5.1×` less) | 669 ms | 50,827 |
+| **`go-mongo-cdc` (`4` pods, default `chunks=16`, `maxConcurrency=4`/pod)** | **0.078s** | **0.273s** | **637,848 /s** | **23.7×** (`14.8×` cold) | **156.5 MiB** (`40.6 MiB`/pod; `3.4×` less) | 673 ms | 50,881 |
 
 ### Change Stream Replay (`50,000` inserts)
 
 | Connector &amp; Configuration | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Debezium `3.8.0.Final` (Embedded, 1 stream) | 3.311s | 4.566s | 15,103 /s | 1.0× | 688.9 MiB | 1,197 ms |
-| **`go-mongo-cdc` (`p=1`, `auto` checkpoint)** | **1.383s** | **1.476s** | **36,148 /s** | **2.4×** (`3.1×` cold) | **94.0 MiB** (`7.3×` less) | **1,003 ms** |
-| **`go-mongo-cdc` (`p=4`, `auto` checkpoint)** | **1.048s** | **1.191s** | **47,729 /s** | **3.2×** (`3.8×` cold) | **152.2 MiB** (`4.5×` less) | 3,629 ms |
-| **`go-mongo-cdc` (`p=15`, `auto` checkpoint)** | **2.595s** | **2.815s** | **19,269 /s** | **1.3×** (`1.6×` cold) | **142.6 MiB** (`4.8×` less) | 28,114 ms |
+| Debezium `3.8.0.Final` (Embedded, 1 stream) | 3.252s | 4.483s | 15,377 /s | 1.0× | 549.5 MiB | 1,199 ms |
+| **`go-mongo-cdc` (`1` pod, 1 stream, zero `$expr`)** | **1.290s** | **1.343s** | **38,769 /s** | **2.5×** (`3.3×` cold) | **94.4 MiB** (`5.8×` less) | **949 ms** |
+| **`go-mongo-cdc` (`4` pods, 4 dynamic streams)** | **1.100s** | **1.474s** | **45,440 /s** | **3.0×** (`3.0×` cold) | **206.8 MiB** (`52.1 MiB`/pod; `2.7×` less) | 3,686 ms |
 
 ### Change Stream Replay (`10,000` updates on `1,000` docs)
 
 | Connector &amp; Configuration | Capture Mode | Active Time | Cold-Start | Throughput (Active) | Speedup vs. Debezium | Peak RSS | MongoDB CPU |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Debezium `3.8.0.Final` | `change_streams_update_full` | 1.493s | 2.725s | 6,699 /s | 1.0× | 485.7 MiB | 702 ms |
-| **`go-mongo-cdc` (`p=1`)** | `updateLookup` | **0.615s** | **0.724s** | **16,248 /s** | **2.4×** (`3.8×` cold) | **47.5 MiB** (`10.2×` less) | **602 ms** |
-| **`go-mongo-cdc` (`p=4`)** | `updateLookup` | **0.453s** | **0.616s** | **22,073 /s** | **3.3×** (`4.4×` cold) | **47.3 MiB** (`10.3×` less) | 1,877 ms |
-| Debezium `3.8.0.Final` | `change_streams` (delta) | 0.801s | 2.038s | 12,486 /s | 1.0× (delta) | 328.4 MiB | 325 ms |
-| **`go-mongo-cdc` (`p=1`)** | `default` (delta) | **0.264s** | **0.364s** | **37,833 /s** | **3.0×** (`5.6×` cold) | **28.4 MiB** (`11.6×` less) | 371 ms |
-| **`go-mongo-cdc` (`p=4`)** | `default` (delta) | **0.432s** | **0.583s** | **23,143 /s** | **1.9×** (`3.5×` cold) | **28.0 MiB** (`11.7×` less) | 1,853 ms |
+| Debezium `3.8.0.Final` | `change_streams_update_full` | 1.394s | 2.575s | 7,176 /s | 1.0× | 411.6 MiB | 673 ms |
+| **`go-mongo-cdc` (`1` pod)** | `updateLookup` | **0.587s** | **0.634s** | **17,040 /s** | **2.4×** (`4.1×` cold) | **47.2 MiB** (`8.7×` less) | **572 ms** |
+| **`go-mongo-cdc` (`4` pods)** | `updateLookup` | **0.549s** | **0.951s** | **18,221 /s** | **2.5×** (`2.7×` cold) | **104.7 MiB** (`26.6 MiB`/pod; `3.9×` less) | 1,805 ms |
+| Debezium `3.8.0.Final` | `change_streams` (delta) | 0.826s | 2.013s | 12,102 /s | 1.0× (delta) | 314.9 MiB | 318 ms |
+| **`go-mongo-cdc` (`1` pod)** | `default` (delta) | **0.264s** | **0.327s** | **37,871 /s** | **3.1×** (`6.2×` cold) | **28.2 MiB** (`11.2×` less) | 336 ms |
+| **`go-mongo-cdc` (`4` pods)** | `default` (delta) | **0.475s** | **0.876s** | **21,063 /s** | **1.7×** (`2.3×` cold) | **82.9 MiB** (`20.9 MiB`/pod; `3.8×` less) | 1,523 ms |
 
 > **Key takeaways:**
-> - **1-to-1 (`1` stream) vs. Debezium:** `go-mongo-cdc` delivers **2.4–4.3×** higher active throughput (**3.1–7.4×** faster cold-start), **7–18×** lower peak RSS memory (`28–94 MiB` vs. `328–689 MiB`), and comparable or lower MongoDB server CPU.
-> - **Parallel `1×` chunked range snapshots:** Unlike Debezium's single-threaded per-collection snapshot, `go-mongo-cdc`'s chunked `_id`-range bootstrap splits a single collection across concurrent workers with a **`1×` collection scan** (`~50k` docs examined vs. `750k` under hash-modulo scans), scaling snapshot throughput up to **23×** faster than Debezium.
-> - **Minimal MongoDB CPU in stream mode:** Dynamic 1-stream-per-pod membership opens only **1 Change Stream per running pod** (zero `$expr` at 1 pod; scales automatically as pods scale). Pair with `changeStream.fullDocument: default` when deltas suffice (~40–50% lower MongoDB CPU on updates) and `mongodb.connection.readPreference: secondaryPreferred` to offload snapshot and Change Stream CPU off the primary.
+> - **1-to-1 (`1` pod) vs. Debezium:** Out of the box, `go-mongo-cdc` delivers **2.4–12.1×** higher active throughput (**3.3–11.8×** faster cold-start), **5.8–13.1×** lower peak RSS memory (`28–94 MiB` vs. `315–550 MiB`), and **15–21% lower MongoDB server CPU** on `updateLookup` and insert Change Streams. Even restricted to a single snapshot cursor (`chunks=1`, `maxConcurrency=1`), it is **4.9×** faster than Debezium at **18.3×** lower memory.
+> - **Collaborative `1×` chunked range snapshots:** Unlike Debezium's single-threaded per-collection snapshot, `go-mongo-cdc`'s default chunked `_id`-range bootstrap (`chunks: 16`, `maxConcurrency: 4`) hits **326.8k docs/s** on 1 pod (**12.1×** Debezium) and scales collaboratively across 4 pods to **637.8k docs/s** (**23.7×** Debezium, `40.6 MiB`/pod) while keeping a **`1×` collection scan** (`~50k` docs examined).
+> - **Minimal MongoDB CPU in stream mode:** Dynamic 1-stream-per-pod membership opens only **1 Change Stream per running pod** (zero `$expr` overhead at 1 pod; scales automatically as pods scale for downstream-bound workloads). Pair with `changeStream.fullDocument: default` when deltas suffice (~41% lower MongoDB CPU on updates) and `mongodb.connection.readPreference: secondaryPreferred` to offload snapshot and Change Stream CPU off the primary.
 
 ## Installation
 
