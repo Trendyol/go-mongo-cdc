@@ -72,7 +72,7 @@ services:
       - grafana-network
 
   grafana:
-    image: grafana/grafana:11.6.0
+    image: grafana/grafana:13.4.0
     container_name: grafana
     ports:
       - "3000:3000"
