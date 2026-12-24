@@ -22,7 +22,7 @@ services:
       - grafana-network
 
   mongodb:
-    image: mongo:8.0
+    image: mongo:9.0
     container_name: mongodb
     command: mongod --replSet rs0 --bind_ip_all
     ports:
@@ -41,7 +41,7 @@ services:
       start_period: 10s
 
   mongo-init:
-    image: mongo:8.0
+    image: mongo:9.0
     container_name: mongo-init
     depends_on:
       mongodb:
